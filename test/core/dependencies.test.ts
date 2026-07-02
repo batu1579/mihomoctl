@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import type { AppDependencies } from '../../src/core/dependencies.js';
 
 describe('AppDependencies', () => {
-  test('可以表达无 TTY 运行环境且不使用 any', () => {
+  test('可以表达无 TTY 运行环境且保持显式类型', () => {
     const deps: Pick<AppDependencies, 'tty'> = {
       tty: {
         stdin: false,
