@@ -1,19 +1,25 @@
 import { execFile, type ExecFileOptions } from 'node:child_process';
+import * as nodeFs from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { Command } from 'commander';
 import { select } from '@inquirer/prompts';
 
+import {
+  handleStatusCommand,
+  type StatusCommandDependencies
+} from './commands/status.js';
 import {
   handleServiceAction,
   handleServiceCommand,
   handleServiceStatus,
   type ServiceCommandDependencies
 } from './commands/service.js';
-import type { OutputPort, ProcessPort, PromptPort } from './core/dependencies.js';
+import type { AppDependencies, FileSystemPort, OutputPort, ProcessPort, PromptPort } from './core/dependencies.js';
 import { formatError } from './ui/format.js';
 
-type PendingCommandName = 'status' | 'node' | 'config';
-type CliDependencies = ServiceCommandDependencies;
+type PendingCommandName = 'node' | 'config';
+type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & Pick<AppDependencies, 'clock'>;
+type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<CliDependencies, 'fs' | 'fetch' | 'clock'>>;
 
 const execFileAsync = promisify(execFile);
 
@@ -48,7 +54,7 @@ export function createProgramWithDependencies(deps: CliDependencies): Command {
     .showHelpAfterError()
     .exitOverride();
 
-  registerPendingCommand(program, 'status', '查看 mihomo 运行状态');
+  registerStatusCommand(program, deps);
   registerPendingCommand(program, 'node', '管理代理节点选择');
   registerServiceCommand(program, deps);
   registerPendingCommand(program, 'config', '管理 mihomo 配置文件');
@@ -56,8 +62,15 @@ export function createProgramWithDependencies(deps: CliDependencies): Command {
   return program;
 }
 
-export function createProgram(deps?: CliDependencies): Command {
-  return createProgramWithDependencies(deps ?? createDefaultDependencies());
+export function createProgram(deps?: CliDependencyOverrides): Command {
+  if (deps === undefined) {
+    return createProgramWithDependencies(createDefaultDependencies());
+  }
+
+  return createProgramWithDependencies({
+    ...createDefaultDependencies(),
+    ...deps
+  });
 }
 
 export async function main(
@@ -119,15 +132,59 @@ function registerServiceCommand(program: Command, deps: CliDependencies): void {
     });
 }
 
+function registerStatusCommand(program: Command, deps: CliDependencies): void {
+  program
+    .command('status')
+    .description('查看 mihomo 运行状态')
+    .action(async () => {
+      await handleStatusCommand(deps);
+    });
+}
+
 function createDefaultDependencies(): CliDependencies {
   return {
+    fs: createNodeFileSystemPort(),
     process: createNodeProcessPort(),
+    fetch: createNodeFetchPort(),
+    clock: {
+      now: () => new Date()
+    },
     output: createNodeOutputPort(),
     tty: {
       stdin: process.stdin.isTTY === true,
       stdout: process.stdout.isTTY === true
     },
     prompt: createNodePromptPort()
+  };
+}
+
+function createNodeFileSystemPort(): FileSystemPort {
+  return {
+    readFile: async (path) => nodeFs.readFile(path, 'utf8'),
+    writeFile: async (path, data) => {
+      await nodeFs.writeFile(path, data);
+    },
+    copyFile: async (source, destination) => {
+      await nodeFs.copyFile(source, destination);
+    },
+    rename: async (source, destination) => {
+      await nodeFs.rename(source, destination);
+    },
+    rm: async (path, options) => {
+      await nodeFs.rm(path, options);
+    },
+    mkdir: async (path, options) => {
+      await nodeFs.mkdir(path, options);
+    },
+    readdir: async (path) => nodeFs.readdir(path),
+    lstat: async (path) => nodeFs.lstat(path),
+    stat: async (path) => nodeFs.stat(path),
+    readlink: async (path) => nodeFs.readlink(path),
+    symlink: async (target, path) => {
+      await nodeFs.symlink(target, path);
+    },
+    realpath: async (path) => nodeFs.realpath(path),
+    mkdtemp: async (prefix) => nodeFs.mkdtemp(prefix)
   };
 }
 
@@ -151,6 +208,41 @@ function createNodeProcessPort(): ProcessPort {
           stderr: textFromExecOutput(failure.stderr) || failure.message
         };
       }
+    }
+  };
+}
+
+function createNodeFetchPort(): AppDependencies['fetch'] {
+  return {
+    fetch: async (url, options) => {
+      const requestOptions: Parameters<typeof fetch>[1] = {};
+
+      if (options?.method !== undefined) {
+        requestOptions.method = options.method;
+      }
+
+      if (options?.headers !== undefined) {
+        requestOptions.headers = { ...options.headers };
+      }
+
+      if (options?.body !== undefined) {
+        requestOptions.body = options.body;
+      }
+
+      const response = await fetch(url, requestOptions);
+
+      return {
+        ok: response.ok,
+        status: response.status,
+        headers: {
+          get: (name) => response.headers.get(name)
+        },
+        text: async () => response.text(),
+        json: async () => {
+          const payload: unknown = await response.json();
+          return payload;
+        }
+      };
     }
   };
 }
