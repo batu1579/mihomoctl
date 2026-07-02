@@ -4,7 +4,7 @@ import type { ClockPort, FileSystemPort } from './dependencies.js';
 export interface ReplaceActiveConfigSymlinkOptions {
   activeConfigPath: string;
   targetProfilePath: string;
-  fs: Pick<FileSystemPort, 'symlink' | 'rename'>;
+  fs: Pick<FileSystemPort, 'symlink' | 'rename' | 'rm'>;
   clock: Pick<ClockPort, 'now'>;
 }
 
@@ -12,7 +12,24 @@ export async function replaceActiveConfigSymlink(options: ReplaceActiveConfigSym
   const temporarySymlinkPath = buildTemporarySymlinkPath(options.activeConfigPath, options.clock.now());
 
   await options.fs.symlink(options.targetProfilePath, temporarySymlinkPath);
-  await options.fs.rename(temporarySymlinkPath, options.activeConfigPath);
+
+  try {
+    await options.fs.rename(temporarySymlinkPath, options.activeConfigPath);
+  } catch (error: unknown) {
+    await cleanupTemporarySymlink(options.fs, temporarySymlinkPath);
+    throw error;
+  }
+}
+
+async function cleanupTemporarySymlink(
+  fs: Pick<FileSystemPort, 'rm'>,
+  temporarySymlinkPath: string
+): Promise<void> {
+  try {
+    await fs.rm(temporarySymlinkPath, { force: true });
+  } catch {
+    // 清理失败不覆盖原始 rename 错误。
+  }
 }
 
 function buildTemporarySymlinkPath(activeConfigPath: string, now: Date): string {
