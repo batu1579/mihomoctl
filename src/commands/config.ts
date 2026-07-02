@@ -1,3 +1,4 @@
+import { posix as pathPosix } from 'node:path';
 import type { AppErrorCode, Result } from '../core/result.js';
 import type { ClockPort, FetchPort, FileSystemPort, OutputPort, ProcessPort, TtyPort } from '../core/dependencies.js';
 import { DEFAULT_ACTIVE_CONFIG_PATH, DEFAULT_PROFILES_DIR } from '../core/paths.js';
@@ -20,6 +21,8 @@ const APP_ERROR_CODES = new Set<AppErrorCode>([
 ]);
 
 type ConfigListFileSystem = Pick<FileSystemPort, 'readdir' | 'realpath' | 'lstat'>;
+type ConfigDeleteFileSystem = Pick<FileSystemPort, 'lstat' | 'realpath' | 'rm'>;
+type ConfigRenameFileSystem = Pick<FileSystemPort, 'lstat' | 'realpath' | 'rename' | 'symlink' | 'rm' | 'readdir'>;
 type ConfigUseFileSystem = Pick<
   FileSystemPort,
   'lstat' | 'readFile' | 'symlink' | 'rename' | 'rm' | 'mkdir' | 'writeFile' | 'mkdtemp'
@@ -28,14 +31,34 @@ type ActiveConfigSymlinkDependencies = {
   fs: Pick<FileSystemPort, 'lstat'>;
   output: OutputPort;
 };
+type ProfileFileDependencies = {
+  fs: Pick<FileSystemPort, 'lstat'>;
+  output: OutputPort;
+};
+type ProfileRealPathDependencies = {
+  fs: Pick<FileSystemPort, 'realpath'>;
+  output: OutputPort;
+};
+type ReplaceActiveSymlinkDependencies = {
+  fs: Pick<FileSystemPort, 'symlink' | 'rename' | 'rm'>;
+  clock: ClockPort;
+  output: OutputPort;
+  replaceSymlink?: ReplaceSymlink;
+};
 type RestartService = () => Promise<Result<unknown> | void>;
 type ValidateConfig = (yamlText: string, targetProfilePath: string) => Promise<Result<void>>;
 type ReplaceSymlink = (options: ReplaceActiveConfigSymlinkOptions) => Promise<void>;
 type UseConfig = (fileName: string, options: ConfigCommandOptions) => Promise<void>;
+type ListConfig = (options: ConfigCommandOptions) => Promise<void>;
 
 export interface ConfigCommandOptions {
   dir?: string;
   activeConfigPath?: string;
+}
+
+export interface ConfigDeleteOptions extends ConfigCommandOptions {
+  yes?: boolean;
+  confirmed?: boolean;
 }
 
 export interface ConfigAddOptions extends ConfigCommandOptions {
@@ -46,6 +69,19 @@ export interface ConfigAddOptions extends ConfigCommandOptions {
 export interface ConfigListDependencies {
   fs: ConfigListFileSystem;
   output: OutputPort;
+}
+
+export interface ConfigDeleteDependencies {
+  fs: ConfigDeleteFileSystem;
+  output: OutputPort;
+}
+
+export interface ConfigRenameDependencies {
+  fs: ConfigRenameFileSystem;
+  clock: ClockPort;
+  output: OutputPort;
+  replaceSymlink?: ReplaceSymlink;
+  listConfig?: ListConfig;
 }
 
 export interface ConfigAddDependencies extends ConfigUseDependencies {
@@ -145,6 +181,53 @@ export async function handleConfigAdd(
   }
 }
 
+export async function handleConfigDelete(
+  deps: ConfigDeleteDependencies,
+  fileName: string,
+  options: ConfigDeleteOptions = {},
+): Promise<void> {
+  const profilesDir = resolveProfilesDir(options);
+  const activeConfigPath = resolveActiveConfigPath(options);
+  const targetProfilePath = resolveTargetProfilePath(deps, profilesDir, fileName);
+
+  await assertTargetProfileFile(deps, fileName, targetProfilePath);
+  await assertActiveConfigSymlink(deps, activeConfigPath);
+  await assertProfileIsNotActive(deps, activeConfigPath, fileName, targetProfilePath);
+  assertDeleteConfirmed(deps, fileName, options);
+  await deleteProfileFile(deps, fileName, targetProfilePath);
+
+  deps.output.info(`已删除 profile：${fileName}`);
+}
+
+export async function handleConfigRename(
+  deps: ConfigRenameDependencies,
+  oldName: string,
+  newName: string,
+  options: ConfigCommandOptions = {},
+): Promise<void> {
+  const profilesDir = resolveProfilesDir(options);
+  const activeConfigPath = resolveActiveConfigPath(options);
+  const oldProfilePath = resolveTargetProfilePath(deps, profilesDir, oldName);
+  const newProfilePath = resolveTargetProfilePath(deps, profilesDir, newName);
+
+  await assertTargetProfileFile(deps, oldName, oldProfilePath);
+  const oldProfileRealPath = await assertProfileRealPathInsideProfilesDir(deps, profilesDir, oldName, oldProfilePath);
+  await assertProfileDoesNotExist(deps, newName, newProfilePath);
+  await assertActiveConfigSymlink(deps, activeConfigPath);
+
+  const activeProfilePath = await readRealPath(deps, activeConfigPath, '读取 active config 目标失败');
+  const oldProfileIsActive = activeProfilePath === oldProfileRealPath;
+
+  await renameProfileFile(deps, oldName, newName, oldProfilePath, newProfilePath);
+
+  if (oldProfileIsActive) {
+    await replaceActiveSymlink(deps, activeConfigPath, newProfilePath);
+  }
+
+  deps.output.info(`已重命名 profile：${oldName} -> ${newName}`);
+  await listConfigAfterRename(deps, options);
+}
+
 export async function handleConfigCommand(deps: ConfigCommandDependencies): Promise<void> {
   if (!deps.tty.stdin || !deps.tty.stdout) {
     const message = [
@@ -237,7 +320,7 @@ function resolveTargetProfilePath(
 }
 
 async function assertTargetProfileFile(
-  deps: ConfigUseDependencies,
+  deps: ProfileFileDependencies,
   fileName: string,
   targetProfilePath: string,
 ): Promise<void> {
@@ -269,7 +352,7 @@ async function readTargetYaml(
 }
 
 async function assertProfileDoesNotExist(
-  deps: ConfigAddDependencies,
+  deps: ProfileFileDependencies,
   fileName: string,
   targetProfilePath: string,
 ): Promise<void> {
@@ -410,7 +493,7 @@ async function validateTargetConfigWithMihomo(
 }
 
 async function replaceActiveSymlink(
-  deps: ConfigUseDependencies,
+  deps: ReplaceActiveSymlinkDependencies,
   activeConfigPath: string,
   targetProfilePath: string,
 ): Promise<void> {
@@ -425,6 +508,115 @@ async function replaceActiveSymlink(
   } catch (error: unknown) {
     fail(deps, 'COMMAND_FAILED', `更新 active config symlink 失败：${messageFromUnknown(error)}`);
   }
+}
+
+async function assertProfileIsNotActive(
+  deps: ConfigDeleteDependencies,
+  activeConfigPath: string,
+  fileName: string,
+  targetProfilePath: string,
+): Promise<void> {
+  const activeProfilePath = await readRealPath(deps, activeConfigPath, '读取 active config 目标失败');
+  const targetProfileRealPath = await readRealPath(deps, targetProfilePath, `读取 profile ${fileName} 真实路径失败`);
+
+  if (activeProfilePath === targetProfileRealPath) {
+    fail(deps, 'ACTIVE_PROFILE_DELETE_FORBIDDEN', `不能删除当前启用的 profile：${fileName}`);
+  }
+}
+
+function assertDeleteConfirmed(
+  deps: ConfigDeleteDependencies,
+  fileName: string,
+  options: ConfigDeleteOptions,
+): void {
+  if (options.yes === true || options.confirmed === true) {
+    return;
+  }
+
+  fail(deps, 'TTY_REQUIRED', `删除 profile ${fileName} 需要 --yes`);
+}
+
+async function deleteProfileFile(
+  deps: ConfigDeleteDependencies,
+  fileName: string,
+  targetProfilePath: string,
+): Promise<void> {
+  try {
+    await deps.fs.rm(targetProfilePath);
+  } catch (error: unknown) {
+    fail(deps, 'COMMAND_FAILED', `删除 profile ${fileName} 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function assertProfileRealPathInsideProfilesDir(
+  deps: ConfigRenameDependencies,
+  profilesDir: string,
+  fileName: string,
+  profilePath: string,
+): Promise<string> {
+  const profilesDirRealPath = await readRealPath(deps, profilesDir, '读取 profiles 目录真实路径失败');
+  const profileRealPath = await readRealPath(deps, profilePath, `读取 profile ${fileName} 真实路径失败`);
+
+  if (!isInsideDirectory(profilesDirRealPath, profileRealPath)) {
+    fail(deps, 'COMMAND_FAILED', `profile 不在 profiles 目录内：${fileName}`);
+  }
+
+  return profileRealPath;
+}
+
+async function renameProfileFile(
+  deps: ConfigRenameDependencies,
+  oldName: string,
+  newName: string,
+  oldProfilePath: string,
+  newProfilePath: string,
+): Promise<void> {
+  try {
+    await deps.fs.rename(oldProfilePath, newProfilePath);
+  } catch (error: unknown) {
+    fail(deps, 'COMMAND_FAILED', `重命名 profile ${oldName} 到 ${newName} 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function listConfigAfterRename(
+  deps: ConfigRenameDependencies,
+  options: ConfigCommandOptions,
+): Promise<void> {
+  const listConfig = deps.listConfig ?? defaultListConfig(deps);
+
+  try {
+    await listConfig(options);
+  } catch (error: unknown) {
+    if (error instanceof ConfigCommandError) {
+      throw error;
+    }
+
+    fail(deps, 'COMMAND_FAILED', `显示 config 列表失败：${messageFromUnknown(error)}`);
+  }
+}
+
+function defaultListConfig(deps: ConfigRenameDependencies): ListConfig {
+  return async (options: ConfigCommandOptions) => {
+    await handleConfigList(deps, options);
+  };
+}
+
+async function readRealPath(
+  deps: ProfileRealPathDependencies,
+  path: string,
+  messagePrefix: string,
+): Promise<string> {
+  try {
+    return await deps.fs.realpath(path);
+  } catch (error: unknown) {
+    fail(deps, 'COMMAND_FAILED', `${messagePrefix}：${messageFromUnknown(error)}`);
+  }
+}
+
+function isInsideDirectory(directory: string, target: string): boolean {
+  const relativePath = pathPosix.relative(pathPosix.resolve(directory), pathPosix.resolve(target));
+
+  return relativePath === '' || (!relativePath.startsWith('../') && relativePath !== '..' && !pathPosix.isAbsolute(relativePath));
 }
 
 async function restartMihomoService(deps: ConfigUseDependencies): Promise<void> {
