@@ -1,8 +1,9 @@
 import type { AppErrorCode, Result } from '../core/result.js';
-import type { ClockPort, FileSystemPort, OutputPort, ProcessPort, TtyPort } from '../core/dependencies.js';
+import type { ClockPort, FetchPort, FileSystemPort, OutputPort, ProcessPort, TtyPort } from '../core/dependencies.js';
 import { DEFAULT_ACTIVE_CONFIG_PATH, DEFAULT_PROFILES_DIR } from '../core/paths.js';
 import { listProfiles, resolveProfileName, type ProfileSummary } from '../core/profiles.js';
 import { validateMihomoConfig } from '../core/mihomo-validator.js';
+import { normalizeMihomoConfigYaml } from '../core/config-yaml.js';
 import { runServiceAction } from '../core/service.js';
 import {
   replaceActiveConfigSymlink,
@@ -30,15 +31,26 @@ type ActiveConfigSymlinkDependencies = {
 type RestartService = () => Promise<Result<unknown> | void>;
 type ValidateConfig = (yamlText: string, targetProfilePath: string) => Promise<Result<void>>;
 type ReplaceSymlink = (options: ReplaceActiveConfigSymlinkOptions) => Promise<void>;
+type UseConfig = (fileName: string, options: ConfigCommandOptions) => Promise<void>;
 
 export interface ConfigCommandOptions {
   dir?: string;
   activeConfigPath?: string;
 }
 
+export interface ConfigAddOptions extends ConfigCommandOptions {
+  name: string;
+  use?: boolean;
+}
+
 export interface ConfigListDependencies {
   fs: ConfigListFileSystem;
   output: OutputPort;
+}
+
+export interface ConfigAddDependencies extends ConfigUseDependencies {
+  fetch: FetchPort;
+  useConfig?: UseConfig;
 }
 
 export interface ConfigUseDependencies {
@@ -109,6 +121,25 @@ export async function handleConfigUse(
   await replaceActiveSymlink(deps, activeConfigPath, targetProfilePath);
   await restartMihomoService(deps);
   await showStatus(deps);
+}
+
+export async function handleConfigAdd(
+  deps: ConfigAddDependencies,
+  subscriptionUrl: string,
+  options: ConfigAddOptions,
+): Promise<void> {
+  const profilesDir = resolveProfilesDir(options);
+  const targetProfilePath = resolveTargetProfilePath(deps, profilesDir, options.name);
+  const downloadedYaml = await downloadSubscriptionYaml(deps, subscriptionUrl);
+  const normalizedYaml = normalizeDownloadedYaml(deps, downloadedYaml);
+
+  await validateTargetConfig(deps, normalizedYaml, targetProfilePath);
+  await writeProfileConfig(deps, options.name, targetProfilePath, normalizedYaml);
+  deps.output.info(`已保存 profile：${options.name}`);
+
+  if (options.use === true) {
+    await useAddedProfile(deps, options.name, toUseOptions(profilesDir, options));
+  }
 }
 
 export async function handleConfigCommand(deps: ConfigCommandDependencies): Promise<void> {
@@ -232,6 +263,89 @@ async function readTargetYaml(
   } catch (error: unknown) {
     fail(deps, 'COMMAND_FAILED', `读取 profile ${fileName} 失败：${messageFromUnknown(error)}`);
   }
+}
+
+async function downloadSubscriptionYaml(
+  deps: ConfigAddDependencies,
+  subscriptionUrl: string,
+): Promise<string> {
+  let response: Awaited<ReturnType<FetchPort['fetch']>>;
+
+  try {
+    response = await deps.fetch.fetch(subscriptionUrl);
+  } catch (error: unknown) {
+    fail(deps, 'COMMAND_FAILED', `下载订阅失败：${messageFromUnknown(error)}`);
+  }
+
+  if (!response.ok) {
+    fail(deps, 'COMMAND_FAILED', `下载订阅失败：HTTP ${response.status}`);
+  }
+
+  try {
+    return await response.text();
+  } catch (error: unknown) {
+    fail(deps, 'COMMAND_FAILED', `读取订阅内容失败：${messageFromUnknown(error)}`);
+  }
+}
+
+function normalizeDownloadedYaml(
+  deps: ConfigAddDependencies,
+  yamlText: string,
+): string {
+  try {
+    return normalizeMihomoConfigYaml(yamlText);
+  } catch (error: unknown) {
+    fail(deps, 'VALIDATION_FAILED', `mihomo 配置解析失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function writeProfileConfig(
+  deps: ConfigAddDependencies,
+  fileName: string,
+  targetProfilePath: string,
+  yamlText: string,
+): Promise<void> {
+  try {
+    await deps.fs.writeFile(targetProfilePath, yamlText);
+  } catch (error: unknown) {
+    fail(deps, 'COMMAND_FAILED', `保存 profile ${fileName} 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function useAddedProfile(
+  deps: ConfigAddDependencies,
+  fileName: string,
+  options: ConfigCommandOptions,
+): Promise<void> {
+  const useConfig = deps.useConfig ?? defaultUseConfig(deps);
+
+  try {
+    await useConfig(fileName, options);
+  } catch (error: unknown) {
+    if (error instanceof ConfigCommandError) {
+      throw error;
+    }
+
+    fail(deps, 'COMMAND_FAILED', `切换 profile 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+function defaultUseConfig(deps: ConfigAddDependencies): UseConfig {
+  return async (fileName: string, options: ConfigCommandOptions) => {
+    await handleConfigUse(deps, fileName, options);
+  };
+}
+
+function toUseOptions(profilesDir: string, options: ConfigCommandOptions): ConfigCommandOptions {
+  const useOptions: ConfigCommandOptions = {
+    dir: profilesDir
+  };
+
+  if (options.activeConfigPath !== undefined) {
+    useOptions.activeConfigPath = options.activeConfigPath;
+  }
+
+  return useOptions;
 }
 
 async function validateTargetConfig(
