@@ -1,12 +1,12 @@
-# mihomoctl Implementation Plan（实施计划）
+# mihomoctl 实施计划
 
-> **For agentic workers / 给 agentic workers：** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **给自动化执行者：** 实施本计划时必须使用 `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans`，逐任务执行并在任务间复核。本文使用复选框（`- [ ]`）记录执行状态。
 
-**Goal:** 交付一个可全局安装的 TypeScript CLI `mihomoctl`，用于实时查看和管理本机 `mihomo` 服务、节点和 profile 配置。
+**目标：** 交付一个可全局安装的 TypeScript CLI `mihomoctl`，用于实时查看和管理本机 `mihomo` 服务、节点和 profile 配置。
 
-**Architecture:** CLI 层只负责 commander 命令解析和输出编排；业务层通过显式依赖注入访问文件系统、进程、网络、TTY 和交互组件；测试通过内存适配器和 fixture 覆盖行为，避免触碰真实 `/etc/mihomo`、`systemctl`、`ss`、`mihomo.service` 和外部网络。配置状态不落盘，活跃配置只通过 `/etc/mihomo/config.yaml` symlink 实时解析。
+**架构：** CLI 层只负责 commander 命令解析和输出编排。业务层通过显式依赖注入访问文件系统、进程、网络、TTY 和交互组件，测试使用内存适配器与 fixture，避免触碰真实 `/etc/mihomo`、`systemctl`、`ss`、`mihomo.service` 和外部网络。运行状态不写入单独状态文件，活跃配置只通过 `/etc/mihomo/config.yaml` symlink 实时解析。
 
-**Tech Stack:** TypeScript、commander、@inquirer/prompts、yaml、Node 内置 `fetch`、Vitest。
+**技术栈：** TypeScript、commander、@inquirer/prompts、yaml、Node 内置 `fetch`、Vitest。
 
 ---
 
@@ -15,48 +15,50 @@
 - 每个任务都按 TDD 执行：先写失败测试，再写最小实现，再重构。
 - 所有测试文件放在 `test/`，测试夹具放在 `test/fixtures/`。
 - 禁止在 `src/` 放置 `*.test.ts` 或 `*.spec.ts`。
-- 禁止使用 `any`；需要未知输入时使用 `unknown` 并做运行时收窄。
+- 禁止使用 `any`；需要处理未知输入时使用 `unknown` 并做运行时收窄。
 - 测试不得写入真实 `/etc/mihomo`，不得调用真实 `systemctl`、`ss`、`mihomo`、OpenAI、Google 或 ipinfo。
-- 每个任务完成时运行任务内测试、`npm run typecheck`，涉及入口或打包时运行 `npm run build`。
-- 每个任务独立提交。提交前用 `git diff --name-only` 确认只包含该任务文件。
+- 每个任务完成时运行任务内测试、`npm run typecheck`；涉及入口或打包时运行 `npm run build`。
+- 每个任务独立提交。提交前运行 `git diff --name-only`，确认只包含该任务文件。
 
 ## 文件结构
 
-- `src/index.ts`：保留 shebang，调用 `main(process.argv, process.env)`，把退出码交给 Node 进程。
-- `src/cli.ts`：创建 commander program，注册顶层命令和子命令，向命令处理器传入依赖。
+- `src/index.ts`：保留 shebang，调用 `main(process.argv, process.env)`，并设置进程退出码。
+- `src/cli.ts`：创建 commander program，注册顶层命令和子命令，并向命令处理器传入依赖。
 - `src/types.ts`：共享领域类型，例如路径配置、服务状态、端口状态、profile 摘要、网络可达性、命令结果。
 - `src/core/result.ts`：统一 `Ok` / `Err` 结果类型和错误码。
 - `src/core/dependencies.ts`：定义文件系统、进程执行、fetch、时钟、TTY、交互选择和输出依赖接口。
-- `src/core/paths.ts`：默认路径、profile 目录解析、文件名校验、profile 文件扩展校验。
+- `src/core/paths.ts`：默认路径、profile 目录解析、文件名校验、profile 文件扩展名校验。
 - `src/core/profiles.ts`：profile 列表、活跃 symlink 解析、当前 profile 标记、外部目录判断。
 - `src/core/config-yaml.ts`：YAML 解析、必要字段补齐、候选配置序列化。
-- `src/core/mihomo-validator.ts`：用临时目录和 `mihomo -t -d <dir>` 校验候选配置。
-- `src/core/symlink.ts`：原子 symlink 替换和迁移前备份策略。
-- `src/core/service.ts`：`systemctl` enabled/active/restart/enable/disable 适配。
+- `src/core/mihomo-validator.ts`：使用临时目录和 `mihomo -t -d <dir>` 校验候选配置。
+- `src/core/symlink.ts`：原子 symlink 替换。
+- `src/core/migration.ts`：普通 `/etc/mihomo/config.yaml` 迁移流程。
+- `src/core/service.ts`：`systemctl` enabled、active、enable、disable、restart 适配。
 - `src/core/ports.ts`：解析 `ss` 输出并判断 7890、7891、9090 监听状态。
 - `src/core/network.ts`：ipinfo、OpenAI/Codex、Google 可达性检查。
-- `src/core/mihomo-api.ts`：访问 `http://127.0.0.1:9090/proxies` 并切换策略组节点。
+- `src/core/mihomo-api.ts`：访问 `http://127.0.0.1:9090/proxies`，读取当前节点并切换策略组节点。
 - `src/core/status.ts`：汇总服务、端口、配置、节点、出口国家和网络可达性。
 - `src/commands/status.ts`：实现 `mihomoctl status` 输出。
 - `src/commands/service.ts`：实现 `mihomoctl service` 及其子命令。
 - `src/commands/node.ts`：实现 `mihomoctl node`、`node list`、`node use`。
 - `src/commands/config.ts`：实现 `mihomoctl config`、`list`、`add`、`use`、`delete`、`rename`。
-- `src/ui/pick.ts`：实现 `pickFromLargeList<T>()` 和无 TTY 错误。
-- `src/ui/format.ts`：统一中文输出、状态表格和错误消息。
+- `src/ui/pick.ts`：实现 `pickFromLargeList<T>()`、短列表选择和无 TTY 错误。
+- `src/ui/format.ts`：统一中文输出、状态摘要和错误消息。
 - `test/fixtures/profiles/`：profile YAML fixture。
 - `test/fixtures/ss/`：`ss` 输出 fixture。
 - `test/fixtures/mihomo-api/`：mihomo API JSON fixture。
 
-## Task 1: 结果类型、依赖接口和测试约束
+## 任务 1：结果类型、依赖接口和测试约束
 
-**Files:**
-- Create: `src/core/result.ts`
-- Create: `src/core/dependencies.ts`
-- Modify: `src/types.ts`
-- Test: `test/core/result.test.ts`
-- Test: `test/core/dependencies.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/core/result.ts`
+- 新建：`src/core/dependencies.ts`
+- 修改：`src/types.ts`
+- 测试：`test/core/result.test.ts`
+- 测试：`test/core/dependencies.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/core/result.test.ts
@@ -64,7 +66,7 @@ import { describe, expect, test } from 'vitest';
 import { err, isErr, isOk, ok, unwrapOrThrow } from '../../src/core/result.js';
 
 describe('result', () => {
-  test('ok result carries a typed value', () => {
+  test('ok 结果携带类型化值', () => {
     const result = ok({ active: true });
 
     expect(isOk(result)).toBe(true);
@@ -72,7 +74,7 @@ describe('result', () => {
     expect(unwrapOrThrow(result)).toEqual({ active: true });
   });
 
-  test('err result carries a code and message', () => {
+  test('err 结果携带错误码和中文消息', () => {
     const result = err('CONFIG_NOT_SYMLINK', '需要先初始化配置 symlink');
 
     expect(isErr(result)).toBe(true);
@@ -93,7 +95,7 @@ import { describe, expect, test } from 'vitest';
 import type { AppDependencies } from '../../src/core/dependencies.js';
 
 describe('AppDependencies', () => {
-  test('can model non-TTY execution without any', () => {
+  test('可以表达无 TTY 运行环境且不使用 any', () => {
     const deps: Pick<AppDependencies, 'tty'> = {
       tty: {
         stdin: false,
@@ -107,19 +109,46 @@ describe('AppDependencies', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/core/result.test.ts test/core/dependencies.test.ts`
+运行：`npm test -- test/core/result.test.ts test/core/dependencies.test.ts`
 
-Expected: FAIL，提示找不到 `src/core/result.js` 或 `src/core/dependencies.js`。
+预期：测试失败，错误指出找不到 `src/core/result.js` 或 `src/core/dependencies.js`。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Create `src/core/result.ts` with exported `AppErrorCode`, `AppError`, `Ok<T>`, `Err`, `Result<T>`, `ok`, `err`, `isOk`, `isErr`, `unwrapOrThrow`.
+实现 `src/core/result.ts`：
 
-Create `src/core/dependencies.ts` with exported interfaces for `FileSystemPort`, `ProcessPort`, `FetchPort`, `ClockPort`, `TtyPort`, `PromptPort`, `OutputPort`, and `AppDependencies`. Every method returns typed `Promise` values and uses `unknown` for untrusted JSON.
+```ts
+export type AppErrorCode =
+  | 'CONFIG_NOT_SYMLINK'
+  | 'TTY_REQUIRED'
+  | 'VALIDATION_FAILED'
+  | 'ACTIVE_PROFILE_DELETE_FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'COMMAND_FAILED';
 
-Update `src/types.ts` with shared types:
+export interface AppError {
+  code: AppErrorCode;
+  message: string;
+}
+
+export interface Ok<T> {
+  ok: true;
+  value: T;
+}
+
+export interface Err {
+  ok: false;
+  error: AppError;
+}
+
+export type Result<T> = Ok<T> | Err;
+```
+
+实现 `src/core/dependencies.ts`，定义 `FileSystemPort`、`ProcessPort`、`FetchPort`、`ClockPort`、`TtyPort`、`PromptPort`、`OutputPort` 和 `AppDependencies`。所有外部 JSON 输入使用 `unknown`。
+
+更新 `src/types.ts`：
 
 ```ts
 export type TopLevelCommand = 'status' | 'node' | 'service' | 'config';
@@ -128,42 +157,43 @@ export type ServiceAction = 'status' | 'on' | 'off' | 'restart';
 export type NetworkTarget = 'ipinfo' | 'openai' | 'google';
 ```
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/core/result.test.ts test/core/dependencies.test.ts`
+运行：`npm test -- test/core/result.test.ts test/core/dependencies.test.ts`
 
-Expected: PASS，2 个测试文件通过。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck and commit**
+- [ ] **步骤 5：类型检查并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/core/result.ts src/core/dependencies.ts src/types.ts test/core/result.test.ts test/core/dependencies.test.ts
 git commit -m "feat: add core result and dependency ports"
 ```
 
-## Task 2: CLI 程序骨架和帮助输出
+## 任务 2：CLI 程序骨架和帮助输出
 
-**Files:**
-- Modify: `src/index.ts`
-- Create: `src/cli.ts`
-- Create: `src/ui/format.ts`
-- Test: `test/cli.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 修改：`src/index.ts`
+- 新建：`src/cli.ts`
+- 新建：`src/ui/format.ts`
+- 测试：`test/cli.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/cli.test.ts
 import { describe, expect, test } from 'vitest';
 import { createProgram } from '../src/cli.js';
 
-describe('CLI help', () => {
-  test('registers top-level commands', () => {
+describe('CLI 帮助输出', () => {
+  test('注册顶层命令', () => {
     const program = createProgram();
     const help = program.helpInformation();
 
@@ -173,86 +203,88 @@ describe('CLI help', () => {
     expect(help).toContain('config');
   });
 
-  test('uses mihomoctl as command name', () => {
-    const program = createProgram();
-
-    expect(program.name()).toBe('mihomoctl');
+  test('命令名是 mihomoctl', () => {
+    expect(createProgram().name()).toBe('mihomoctl');
   });
 });
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/cli.test.ts`
+运行：`npm test -- test/cli.test.ts`
 
-Expected: FAIL，提示找不到 `src/cli.js` 或 `createProgram`。
+预期：测试失败，错误指出找不到 `src/cli.js` 或 `createProgram`。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Create `src/cli.ts` exporting `createProgram()` and `main(argv, env, deps?)`. Register commands without business behavior beyond returning “命令尚未实现” for unimplemented handlers. `src/index.ts` imports `main` and sets `process.exitCode`.
+`src/cli.ts` 导出：
 
-Create `src/ui/format.ts` exporting `formatError(message: string): string` and `formatInfo(message: string): string` for later reuse.
+```ts
+export function createProgram(): Command;
+export async function main(argv: readonly string[], env: NodeJS.ProcessEnv): Promise<number>;
+```
 
-- [ ] **Step 4: Run test to verify GREEN**
+注册 `status`、`node`、`service`、`config` 顶层命令；未实现的处理器只输出“命令尚未实现”并返回非 0。`src/index.ts` 保留 shebang，调用 `main()`。`src/ui/format.ts` 提供 `formatInfo()` 和 `formatError()`。
 
-Run: `npm test -- test/cli.test.ts`
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Expected: PASS。
+运行：`npm test -- test/cli.test.ts`
 
-- [ ] **Step 5: Build and commit**
+预期：测试通过。
 
-Run: `npm run typecheck`
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Expected: exit 0。
+运行：`npm run typecheck`
 
-Run: `npm run build`
+预期：退出码为 0。
 
-Expected: exit 0 and `dist/index.js` exists.
+运行：`npm run build`
 
-Commit:
+预期：退出码为 0，生成 `dist/index.js`。
+
+提交：
 
 ```bash
 git add src/index.ts src/cli.ts src/ui/format.ts test/cli.test.ts
 git commit -m "feat: add mihomoctl cli skeleton"
 ```
 
-## Task 3: profile 路径、文件名和 symlink 状态读取
+## 任务 3：profile 路径、文件名和 symlink 状态读取
 
-**Files:**
-- Create: `src/core/paths.ts`
-- Create: `src/core/profiles.ts`
-- Create: `test/core/profiles.test.ts`
-- Create: `test/fixtures/profiles/korea.yaml`
-- Create: `test/fixtures/profiles/us.yml`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/core/paths.ts`
+- 新建：`src/core/profiles.ts`
+- 测试：`test/core/profiles.test.ts`
+- 夹具：`test/fixtures/profiles/korea.yaml`
+- 夹具：`test/fixtures/profiles/us.yml`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/core/profiles.test.ts
 import { describe, expect, test } from 'vitest';
-import { listProfiles, resolveProfileName } from '../../src/core/profiles.js';
 import { isProfileFileName } from '../../src/core/paths.js';
+import { listProfiles, resolveProfileName } from '../../src/core/profiles.js';
 
-describe('profile files', () => {
-  test('accepts only yaml and yml file names without path separators', () => {
+describe('profile 文件', () => {
+  test('只接受 profiles 目录内的 yaml 和 yml 文件名', () => {
     expect(isProfileFileName('korea.yaml')).toBe(true);
     expect(isProfileFileName('us.yml')).toBe(true);
     expect(isProfileFileName('../secret.yaml')).toBe(false);
     expect(isProfileFileName('mihomo.json')).toBe(false);
   });
 
-  test('lists all yaml and yml profiles and marks the active symlink target', async () => {
-    const files = new Map<string, string>([
-      ['/etc/mihomo/profiles/korea.yaml', 'mode: rule\n'],
-      ['/etc/mihomo/profiles/us.yml', 'mode: rule\n'],
-      ['/etc/mihomo/profiles/readme.txt', 'ignore\n']
-    ]);
+  test('列出全部 yaml 和 yml profile 并标记当前 symlink 目标', async () => {
     const fs = {
       readDir: async () => ['korea.yaml', 'us.yml', 'readme.txt'],
       realPath: async (path: string) => path === '/etc/mihomo/config.yaml'
         ? '/etc/mihomo/profiles/us.yml'
         : path,
-      lstat: async (path: string) => ({ isSymbolicLink: path === '/etc/mihomo/config.yaml', isFile: files.has(path) })
+      lstat: async (path: string) => ({
+        isSymbolicLink: path === '/etc/mihomo/config.yaml',
+        isFile: path !== '/etc/mihomo/profiles/readme.txt'
+      })
     };
 
     const profiles = await listProfiles({
@@ -267,51 +299,52 @@ describe('profile files', () => {
     ]);
   });
 
-  test('resolves a profile name inside the configured directory', () => {
+  test('把 profile 文件名解析到指定 profiles 目录内', () => {
     expect(resolveProfileName('/etc/mihomo/profiles', 'korea.yaml')).toBe('/etc/mihomo/profiles/korea.yaml');
   });
 });
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/core/profiles.test.ts`
+运行：`npm test -- test/core/profiles.test.ts`
 
-Expected: FAIL，提示找不到 `src/core/profiles.js` 或 `src/core/paths.js`。
+预期：测试失败，错误指出找不到 `src/core/profiles.js` 或 `src/core/paths.js`。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement `DEFAULT_ACTIVE_CONFIG_PATH = '/etc/mihomo/config.yaml'`, `DEFAULT_PROFILES_DIR = '/etc/mihomo/profiles'`, `isProfileFileName`, `resolveProfileName`, `listProfiles`. The implementation must preserve all `.yaml` and `.yml` entries and must not truncate lists.
+实现常量 `DEFAULT_ACTIVE_CONFIG_PATH = '/etc/mihomo/config.yaml'`、`DEFAULT_PROFILES_DIR = '/etc/mihomo/profiles'`，以及 `isProfileFileName()`、`resolveProfileName()`、`listProfiles()`。`listProfiles()` 必须保留全部 `.yaml` 和 `.yml` 条目，不做固定数量截断。
 
-- [ ] **Step 4: Run test to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/core/profiles.test.ts`
+运行：`npm test -- test/core/profiles.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck and commit**
+- [ ] **步骤 5：类型检查并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/core/paths.ts src/core/profiles.ts test/core/profiles.test.ts test/fixtures/profiles/korea.yaml test/fixtures/profiles/us.yml
 git commit -m "feat: add profile path handling"
 ```
 
-## Task 4: YAML 补齐和 mihomo 校验适配器
+## 任务 4：YAML 补齐和 mihomo 校验适配器
 
-**Files:**
-- Create: `src/core/config-yaml.ts`
-- Create: `src/core/mihomo-validator.ts`
-- Test: `test/core/config-yaml.test.ts`
-- Test: `test/core/mihomo-validator.test.ts`
-- Fixture: `test/fixtures/profiles/minimal.yaml`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/core/config-yaml.ts`
+- 新建：`src/core/mihomo-validator.ts`
+- 测试：`test/core/config-yaml.test.ts`
+- 测试：`test/core/mihomo-validator.test.ts`
+- 夹具：`test/fixtures/profiles/minimal.yaml`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/core/config-yaml.test.ts
@@ -319,7 +352,7 @@ import { describe, expect, test } from 'vitest';
 import { normalizeMihomoConfigYaml } from '../../src/core/config-yaml.js';
 
 describe('normalizeMihomoConfigYaml', () => {
-  test('adds required mihomo controller fields without removing existing keys', () => {
+  test('补齐必要字段且保留已有字段', () => {
     const output = normalizeMihomoConfigYaml('proxies: []\nproxy-groups: []\n');
 
     expect(output).toContain('mode: rule');
@@ -336,7 +369,7 @@ import { describe, expect, test } from 'vitest';
 import { validateMihomoConfig } from '../../src/core/mihomo-validator.js';
 
 describe('validateMihomoConfig', () => {
-  test('writes candidate config into a temp config.yaml and runs mihomo -t -d tempDir', async () => {
+  test('把候选配置写入临时 config.yaml 并执行 mihomo -t -d', async () => {
     const calls: string[][] = [];
     const result = await validateMihomoConfig({
       yamlText: 'mode: rule\n',
@@ -360,44 +393,45 @@ describe('validateMihomoConfig', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/core/config-yaml.test.ts test/core/mihomo-validator.test.ts`
+运行：`npm test -- test/core/config-yaml.test.ts test/core/mihomo-validator.test.ts`
 
-Expected: FAIL，提示目标模块不存在。
+预期：测试失败，错误指出目标模块不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Use `yaml` package to parse and stringify config. `profile` must become an object and `profile.store-selected` must be `true`. `validateMihomoConfig` writes `<tempDir>/config.yaml`, runs `mihomo -t -d <tempDir>`, returns `Result<void>`, and removes temp dir in both success and failure paths.
+使用 `yaml` 解析和序列化配置。补齐 `mode: rule`、`external-controller: 127.0.0.1:9090` 和 `profile.store-selected: true`。`validateMihomoConfig()` 写入 `<tempDir>/config.yaml`，执行 `mihomo -t -d <tempDir>`，成功返回 `Result<void>`，失败返回带 stderr 的错误结果，并在成功或失败后清理临时目录。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/core/config-yaml.test.ts test/core/mihomo-validator.test.ts`
+运行：`npm test -- test/core/config-yaml.test.ts test/core/mihomo-validator.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck and commit**
+- [ ] **步骤 5：类型检查并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/core/config-yaml.ts src/core/mihomo-validator.ts test/core/config-yaml.test.ts test/core/mihomo-validator.test.ts test/fixtures/profiles/minimal.yaml
 git commit -m "feat: normalize and validate mihomo configs"
 ```
 
-## Task 5: 原子 symlink 替换和普通文件迁移
+## 任务 5：原子 symlink 替换和普通文件迁移
 
-**Files:**
-- Create: `src/core/symlink.ts`
-- Create: `src/core/migration.ts`
-- Test: `test/core/symlink.test.ts`
-- Test: `test/core/migration.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/core/symlink.ts`
+- 新建：`src/core/migration.ts`
+- 测试：`test/core/symlink.test.ts`
+- 测试：`test/core/migration.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/core/symlink.test.ts
@@ -405,7 +439,7 @@ import { describe, expect, test } from 'vitest';
 import { replaceActiveConfigSymlink } from '../../src/core/symlink.js';
 
 describe('replaceActiveConfigSymlink', () => {
-  test('creates a temporary symlink and renames it over config.yaml', async () => {
+  test('先创建临时 symlink 再 rename 覆盖 config.yaml', async () => {
     const operations: string[] = [];
     await replaceActiveConfigSymlink({
       activeConfigPath: '/etc/mihomo/config.yaml',
@@ -431,7 +465,7 @@ import { describe, expect, test } from 'vitest';
 import { planConfigMigration } from '../../src/core/migration.js';
 
 describe('planConfigMigration', () => {
-  test('refuses migration in non-TTY mode', async () => {
+  test('非 TTY 环境拒绝迁移动作', async () => {
     const result = await planConfigMigration({
       activeConfigPath: '/etc/mihomo/config.yaml',
       profilesDir: '/etc/mihomo/profiles',
@@ -449,45 +483,46 @@ describe('planConfigMigration', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/core/symlink.test.ts test/core/migration.test.ts`
+运行：`npm test -- test/core/symlink.test.ts test/core/migration.test.ts`
 
-Expected: FAIL，提示模块不存在。
+预期：测试失败，错误指出目标模块不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement deterministic temp symlink names from `clock.now()`. Implement migration planning that refuses non-TTY destructive action, produces backup path, imported profile path, validation step, symlink replacement step, service restart step, and status display step for interactive flow.
+`replaceActiveConfigSymlink()` 使用 `clock.now()` 生成确定性的临时 symlink 名称，并用 `rename` 原子替换 `/etc/mihomo/config.yaml`。`planConfigMigration()` 在非 TTY 时返回 `TTY_REQUIRED`，在交互式路径中生成备份路径、`imported-<timestamp>.yaml` 路径、校验步骤、symlink 替换步骤、service restart 步骤和 status 显示步骤。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/core/symlink.test.ts test/core/migration.test.ts`
+运行：`npm test -- test/core/symlink.test.ts test/core/migration.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck and commit**
+- [ ] **步骤 5：类型检查并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/core/symlink.ts src/core/migration.ts test/core/symlink.test.ts test/core/migration.test.ts
 git commit -m "feat: add config symlink migration primitives"
 ```
 
-## Task 6: systemctl 服务适配器和 service 命令
+## 任务 6：systemctl 服务适配器和 service 命令
 
-**Files:**
-- Create: `src/core/service.ts`
-- Create: `src/commands/service.ts`
-- Modify: `src/cli.ts`
-- Test: `test/core/service.test.ts`
-- Test: `test/commands/service.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/core/service.ts`
+- 新建：`src/commands/service.ts`
+- 修改：`src/cli.ts`
+- 测试：`test/core/service.test.ts`
+- 测试：`test/commands/service.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/core/service.test.ts
@@ -495,7 +530,7 @@ import { describe, expect, test } from 'vitest';
 import { getServiceStatus, runServiceAction } from '../../src/core/service.js';
 
 describe('service core', () => {
-  test('reads enabled and active status through systemctl', async () => {
+  test('通过 systemctl 读取 enabled 和 active 状态', async () => {
     const calls: string[][] = [];
     const process = {
       execFile: async (command: string, args: string[]) => {
@@ -513,7 +548,7 @@ describe('service core', () => {
     ]);
   });
 
-  test('maps on off restart to systemctl commands', async () => {
+  test('把 on off restart 映射为明确的 systemctl 命令', async () => {
     const calls: string[][] = [];
     const process = {
       execFile: async (command: string, args: string[]) => {
@@ -535,57 +570,58 @@ describe('service core', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/core/service.test.ts test/commands/service.test.ts`
+运行：`npm test -- test/core/service.test.ts test/commands/service.test.ts`
 
-Expected: FAIL，提示模块或命令处理器不存在。
+预期：测试失败，错误指出模块或命令处理器不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement service core with typed action union. Implement command handlers for `service status`, `service on`, `service off`, `service restart`; `mihomoctl service` without subcommand uses prompt dependency and refuses non-TTY with a Chinese message naming pure CLI alternatives.
+实现 `getServiceStatus()`、`runServiceAction()` 和 `handleServiceCommand()`。`mihomoctl service status/on/off/restart` 走纯 CLI 路径；`mihomoctl service` 无子命令时使用短列表选择。无 TTY 时返回中文错误，并提示 `mihomoctl service status`、`mihomoctl service on`、`mihomoctl service off`、`mihomoctl service restart`。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/core/service.test.ts test/commands/service.test.ts`
+运行：`npm test -- test/core/service.test.ts test/commands/service.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck, build, commit**
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/core/service.ts src/commands/service.ts src/cli.ts test/core/service.test.ts test/commands/service.test.ts
 git commit -m "feat: add service command"
 ```
 
-## Task 7: 端口、网络、mihomo API 只读能力和状态聚合
+## 任务 7：端口、网络、mihomo API 只读能力和 status 命令
 
-**Files:**
-- Create: `src/core/ports.ts`
-- Create: `src/core/network.ts`
-- Create: `src/core/mihomo-api.ts`
-- Create: `src/core/status.ts`
-- Create: `src/commands/status.ts`
-- Modify: `src/cli.ts`
-- Test: `test/core/ports.test.ts`
-- Test: `test/core/network.test.ts`
-- Test: `test/core/mihomo-api-status.test.ts`
-- Test: `test/core/status.test.ts`
-- Test: `test/commands/status.test.ts`
-- Fixture: `test/fixtures/ss/listening.txt`
-- Fixture: `test/fixtures/mihomo-api/proxies.json`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/core/ports.ts`
+- 新建：`src/core/network.ts`
+- 新建：`src/core/mihomo-api.ts`
+- 新建：`src/core/status.ts`
+- 新建：`src/commands/status.ts`
+- 修改：`src/cli.ts`
+- 测试：`test/core/ports.test.ts`
+- 测试：`test/core/network.test.ts`
+- 测试：`test/core/mihomo-api-status.test.ts`
+- 测试：`test/core/status.test.ts`
+- 测试：`test/commands/status.test.ts`
+- 夹具：`test/fixtures/ss/listening.txt`
+- 夹具：`test/fixtures/mihomo-api/proxies.json`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/core/ports.test.ts
@@ -593,7 +629,7 @@ import { describe, expect, test } from 'vitest';
 import { parseListeningPorts } from '../../src/core/ports.js';
 
 describe('parseListeningPorts', () => {
-  test('detects 7890 7891 and 9090 from ss output', () => {
+  test('从 ss 输出中识别 7890 7891 9090', () => {
     const output = [
       'tcp LISTEN 0 4096 127.0.0.1:7890 0.0.0.0:*',
       'tcp LISTEN 0 4096 127.0.0.1:9090 0.0.0.0:*'
@@ -614,7 +650,7 @@ import { describe, expect, test } from 'vitest';
 import { checkOpenAIReachability } from '../../src/core/network.js';
 
 describe('network checks', () => {
-  test('treats OpenAI HTTP 401 as reachable', async () => {
+  test('OpenAI HTTP 401 视为网络可达', async () => {
     const result = await checkOpenAIReachability(async () => new Response('', { status: 401 }));
 
     expect(result).toEqual({ target: 'openai', reachable: true, status: 401 });
@@ -628,7 +664,7 @@ import { describe, expect, test } from 'vitest';
 import { getCurrentProxySelection } from '../../src/core/mihomo-api.js';
 
 describe('getCurrentProxySelection', () => {
-  test('reads current node from the default policy group', async () => {
+  test('从默认策略组读取当前节点', async () => {
     const payload = {
       proxies: {
         '🚀 节点选择': {
@@ -649,49 +685,50 @@ describe('getCurrentProxySelection', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/core/ports.test.ts test/core/network.test.ts test/core/mihomo-api-status.test.ts test/core/status.test.ts test/commands/status.test.ts`
+运行：`npm test -- test/core/ports.test.ts test/core/network.test.ts test/core/mihomo-api-status.test.ts test/core/status.test.ts test/commands/status.test.ts`
 
-Expected: FAIL，提示模块不存在。
+预期：测试失败，错误指出目标模块不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement `ss -ltn` adapter, parse exact ports 7890/7891/9090, implement network checks for ipinfo/OpenAI/Google with status rules from `docs/design.md`, implement `getCurrentProxySelection` against `http://127.0.0.1:9090/proxies`, and implement `buildStatusReport(deps)` that composes service, ports, profiles, mihomo API current node and network checks.
+实现 `ss -ltn` 适配器、端口解析、ipinfo/OpenAI/Google 可达性规则、`getCurrentProxySelection()` 和 `buildStatusReport()`。`status` 输出包含 service enabled/active、端口 7890/7891/9090、当前 symlink 目标、当前配置是否位于 profiles 目录、默认策略组、当前节点、出口国家、OpenAI/Codex 可达性和 Google 可达性。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/core/ports.test.ts test/core/network.test.ts test/core/mihomo-api-status.test.ts test/core/status.test.ts test/commands/status.test.ts`
+运行：`npm test -- test/core/ports.test.ts test/core/network.test.ts test/core/mihomo-api-status.test.ts test/core/status.test.ts test/commands/status.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck, build, commit**
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/core/ports.ts src/core/network.ts src/core/mihomo-api.ts src/core/status.ts src/commands/status.ts src/cli.ts test/core/ports.test.ts test/core/network.test.ts test/core/mihomo-api-status.test.ts test/core/status.test.ts test/commands/status.test.ts test/fixtures/ss/listening.txt test/fixtures/mihomo-api/proxies.json
 git commit -m "feat: add status command"
 ```
 
-## Task 8: mihomo API 和 node 命令
+## 任务 8：mihomo API 节点切换和 node 命令
 
-**Files:**
-- Modify: `src/core/mihomo-api.ts`
-- Create: `src/commands/node.ts`
-- Modify: `src/cli.ts`
-- Test: `test/core/mihomo-api.test.ts`
-- Test: `test/commands/node.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 修改：`src/core/mihomo-api.ts`
+- 新建：`src/commands/node.ts`
+- 修改：`src/cli.ts`
+- 测试：`test/core/mihomo-api.test.ts`
+- 测试：`test/commands/node.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/core/mihomo-api.test.ts
@@ -699,7 +736,7 @@ import { describe, expect, test } from 'vitest';
 import { listSelectableNodes, switchNode } from '../../src/core/mihomo-api.js';
 
 describe('mihomo api', () => {
-  test('extracts nodes from the default policy group', async () => {
+  test('从默认策略组提取可选节点', async () => {
     const payload = {
       proxies: {
         '🚀 节点选择': {
@@ -718,7 +755,7 @@ describe('mihomo api', () => {
     });
   });
 
-  test('switches node through PUT /proxies/group', async () => {
+  test('通过 PUT /proxies/<group> 切换节点', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     await switchNode({
       fetch: async (url, init) => {
@@ -736,46 +773,47 @@ describe('mihomo api', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/core/mihomo-api.test.ts test/commands/node.test.ts`
+运行：`npm test -- test/core/mihomo-api.test.ts test/commands/node.test.ts`
 
-Expected: FAIL，提示 `switchNode` 或 node 命令处理器不存在。
+预期：测试失败，错误指出 `switchNode` 或 node 命令处理器不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Extend the existing `src/core/mihomo-api.ts` with node listing and switching. Keep default group `🚀 节点选择`, decode unknown JSON safely, implement `node list [关键词]` contains-style filtering, `node use <节点名>` switching and status display callback, and interactive `node` using `pickFromLargeList`.
+扩展 `src/core/mihomo-api.ts`，提供节点列表和节点切换能力。默认策略组是 `🚀 节点选择`，对 mihomo API 返回的 `unknown` JSON 做运行时收窄。实现 `node list [关键词]` 的包含式过滤、`node use <节点名>` 的切换和 status 显示回调，以及交互式 `node` 的 `pickFromLargeList()` 路径。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/core/mihomo-api.test.ts test/commands/node.test.ts`
+运行：`npm test -- test/core/mihomo-api.test.ts test/commands/node.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck, build, commit**
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/core/mihomo-api.ts src/commands/node.ts src/cli.ts test/core/mihomo-api.test.ts test/commands/node.test.ts
 git commit -m "feat: add node commands"
 ```
 
-## Task 9: 大列表选择组件和无 TTY 保护
+## 任务 9：大列表选择组件和无 TTY 保护
 
-**Files:**
-- Create: `src/ui/pick.ts`
-- Test: `test/ui/pick.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/ui/pick.ts`
+- 测试：`test/ui/pick.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/ui/pick.test.ts
@@ -783,7 +821,7 @@ import { describe, expect, test } from 'vitest';
 import { filterChoices, requireTtyForInteractive } from '../../src/ui/pick.js';
 
 describe('pickFromLargeList helpers', () => {
-  test('filterChoices returns every matching item without fixed truncation', () => {
+  test('过滤结果保留全部匹配项，不做固定数量截断', () => {
     const choices = Array.from({ length: 80 }, (_, index) => ({
       name: `香港节点 ${index}`,
       value: index
@@ -794,7 +832,7 @@ describe('pickFromLargeList helpers', () => {
     expect(result).toHaveLength(80);
   });
 
-  test('requireTtyForInteractive rejects non-TTY with pure CLI suggestion', () => {
+  test('无 TTY 时返回纯 CLI 替代命令', () => {
     const result = requireTtyForInteractive(
       { stdin: false, stdout: false },
       'mihomoctl node list [关键词] 或 mihomoctl node use <节点名>'
@@ -811,44 +849,45 @@ describe('pickFromLargeList helpers', () => {
 });
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/ui/pick.test.ts`
+运行：`npm test -- test/ui/pick.test.ts`
 
-Expected: FAIL，提示 `src/ui/pick.js` 不存在。
+预期：测试失败，错误指出 `src/ui/pick.js` 不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement `filterChoices` using case-insensitive includes matching and returning the full filtered result. Implement `pickFromLargeList<T>()` with `@inquirer/prompts` `search`, `pageSize` 10-15, and `source(term)` that filters only and does not apply fixed-count truncation. Implement `selectFromShortList<T>()` with `select` for service menu.
+实现 `filterChoices()`，使用大小写不敏感的包含式匹配并返回完整过滤结果。实现 `pickFromLargeList<T>()`，使用 `@inquirer/prompts` 的 `search`，`pageSize` 控制一次可见 10-15 行；`source(term)` 只按输入过滤，不做固定数量截断。实现 `selectFromShortList<T>()`，使用 `select` 支持 service 等短菜单。
 
-- [ ] **Step 4: Run test to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/ui/pick.test.ts`
+运行：`npm test -- test/ui/pick.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck and commit**
+- [ ] **步骤 5：类型检查并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/ui/pick.ts test/ui/pick.test.ts
 git commit -m "feat: add interactive list picker"
 ```
 
-## Task 10: config list 和 config use
+## 任务 10：config list 和 config use
 
-**Files:**
-- Create: `src/commands/config.ts`
-- Modify: `src/cli.ts`
-- Test: `test/commands/config-list.test.ts`
-- Test: `test/commands/config-use.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 新建：`src/commands/config.ts`
+- 修改：`src/cli.ts`
+- 测试：`test/commands/config-list.test.ts`
+- 测试：`test/commands/config-use.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/commands/config-list.test.ts
@@ -856,7 +895,7 @@ import { describe, expect, test } from 'vitest';
 import { handleConfigList } from '../../src/commands/config.js';
 
 describe('config list', () => {
-  test('prints active profile and preserves every profile entry', async () => {
+  test('输出全部 profile 并标记当前启用项', async () => {
     const lines: string[] = [];
     await handleConfigList({
       options: { dir: '/etc/mihomo/profiles' },
@@ -884,7 +923,7 @@ import { describe, expect, test } from 'vitest';
 import { handleConfigUse } from '../../src/commands/config.js';
 
 describe('config use', () => {
-  test('validates target profile before replacing symlink and restarting service', async () => {
+  test('先校验目标 profile，再替换 symlink、重启服务并显示 status', async () => {
     const operations: string[] = [];
     const result = await handleConfigUse({
       fileName: 'korea.yaml',
@@ -910,46 +949,47 @@ describe('config use', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/commands/config-list.test.ts test/commands/config-use.test.ts`
+运行：`npm test -- test/commands/config-list.test.ts test/commands/config-use.test.ts`
 
-Expected: FAIL，提示 `src/commands/config.js` 不存在。
+预期：测试失败，错误指出 `src/commands/config.js` 不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement `config list` and `config use`. `config list` checks active config is symlink, marks active profile, and prints “当前启用配置在外部目录” when symlink target is outside selected `--dir`. `config use` validates the target profile, atomically updates symlink, restarts `mihomo.service`, and displays status.
+实现 `config list` 和 `config use`。`config list` 检查活跃配置是否为 symlink，标记当前 profile，并在 symlink 目标不在本次 `--dir` 目录内时输出“当前启用配置在外部目录”。`config use` 校验目标 profile，通过后原子更新 `/etc/mihomo/config.yaml` symlink，重启 `mihomo.service` 并自动显示 status。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/commands/config-list.test.ts test/commands/config-use.test.ts`
+运行：`npm test -- test/commands/config-list.test.ts test/commands/config-use.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck, build, commit**
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/commands/config.ts src/cli.ts test/commands/config-list.test.ts test/commands/config-use.test.ts
 git commit -m "feat: add config list and use commands"
 ```
 
-## Task 11: config add
+## 任务 11：config add
 
-**Files:**
-- Modify: `src/commands/config.ts`
-- Test: `test/commands/config-add.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 修改：`src/commands/config.ts`
+- 测试：`test/commands/config-add.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/commands/config-add.test.ts
@@ -957,7 +997,7 @@ import { describe, expect, test } from 'vitest';
 import { handleConfigAdd } from '../../src/commands/config.js';
 
 describe('config add', () => {
-  test('downloads normalizes validates and saves without switching by default', async () => {
+  test('下载、补齐、校验并保存配置，默认不切换', async () => {
     const operations: string[] = [];
     const result = await handleConfigAdd({
       subscriptionUrl: 'https://example.com/sub.yaml',
@@ -981,47 +1021,48 @@ describe('config add', () => {
 });
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/commands/config-add.test.ts`
+运行：`npm test -- test/commands/config-add.test.ts`
 
-Expected: FAIL for missing handler or behavior.
+预期：测试失败，错误指出处理器不存在或行为不符合预期。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement download with injected fetch, YAML normalization, temp-dir validation, write to profiles dir only after validation, and optional `--use` path that calls the same internal use handler. Do not persist subscription URL.
+使用注入的 `fetch` 下载订阅内容，补齐 YAML 必要字段，使用临时目录校验，通过后写入 profiles 目录。默认不切换当前配置；带 `--use` 时调用同一个内部 `config use` 流程。不保存订阅链接到任何状态文件。
 
-- [ ] **Step 4: Run test to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/commands/config-add.test.ts`
+运行：`npm test -- test/commands/config-add.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck, build, commit**
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/commands/config.ts test/commands/config-add.test.ts
 git commit -m "feat: add config add command"
 ```
 
-## Task 12: config delete 和 config rename
+## 任务 12：config delete 和 config rename
 
-**Files:**
-- Modify: `src/commands/config.ts`
-- Test: `test/commands/config-delete.test.ts`
-- Test: `test/commands/config-rename.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 修改：`src/commands/config.ts`
+- 测试：`test/commands/config-delete.test.ts`
+- 测试：`test/commands/config-rename.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/commands/config-delete.test.ts
@@ -1029,7 +1070,7 @@ import { describe, expect, test } from 'vitest';
 import { handleConfigDelete } from '../../src/commands/config.js';
 
 describe('config delete', () => {
-  test('refuses to delete current active profile', async () => {
+  test('禁止删除当前启用 profile', async () => {
     const result = await handleConfigDelete({
       fileName: 'korea.yaml',
       options: { dir: '/etc/mihomo/profiles', yes: true },
@@ -1039,7 +1080,7 @@ describe('config delete', () => {
             ? '/etc/mihomo/profiles/korea.yaml'
             : path,
           rm: async () => {
-            throw new Error('rm must not be called');
+            throw new Error('不应调用 rm');
           }
         }
       }
@@ -1062,7 +1103,7 @@ import { describe, expect, test } from 'vitest';
 import { handleConfigRename } from '../../src/commands/config.js';
 
 describe('config rename', () => {
-  test('renames active profile and updates config symlink atomically', async () => {
+  test('重命名当前 profile 后同步更新 config symlink', async () => {
     const operations: string[] = [];
     const result = await handleConfigRename({
       oldName: 'korea.yaml',
@@ -1074,7 +1115,6 @@ describe('config rename', () => {
             ? '/etc/mihomo/profiles/korea.yaml'
             : path,
           rename: async () => operations.push('rename-profile'),
-          symlink: async () => operations.push('symlink'),
           lstat: async () => ({ isFile: true, isSymbolicLink: false })
         },
         replaceSymlink: async () => operations.push('replace-symlink'),
@@ -1088,48 +1128,49 @@ describe('config rename', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/commands/config-delete.test.ts test/commands/config-rename.test.ts`
+运行：`npm test -- test/commands/config-delete.test.ts test/commands/config-rename.test.ts`
 
-Expected: FAIL for missing handlers or behavior.
+预期：测试失败，错误指出处理器不存在或行为不符合预期。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement delete with current-profile protection, interactive confirmation, and `--yes` requirement in non-interactive pure CLI path. Implement rename with extension validation, no overwrite, profile-dir confinement, active symlink update when renaming active profile, and summary output through config list.
+`config delete` 禁止删除当前 symlink 指向的 profile；交互式删除需要二次确认；纯 CLI 删除必须带 `--yes`。`config rename` 校验旧文件位于 profiles 目录内，新文件名必须以 `.yaml` 或 `.yml` 结尾，不允许覆盖已有文件；如果重命名当前启用 profile，重命名后同步原子更新 symlink，并显示 config 摘要。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/commands/config-delete.test.ts test/commands/config-rename.test.ts`
+运行：`npm test -- test/commands/config-delete.test.ts test/commands/config-rename.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck, build, commit**
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/commands/config.ts test/commands/config-delete.test.ts test/commands/config-rename.test.ts
 git commit -m "feat: add config delete and rename commands"
 ```
 
-## Task 13: 交互式 config 菜单和迁移入口
+## 任务 13：交互式 config 菜单和迁移入口
 
-**Files:**
-- Modify: `src/commands/config.ts`
-- Modify: `src/core/migration.ts`
-- Test: `test/commands/config-interactive.test.ts`
-- Test: `test/core/migration-flow.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 修改：`src/commands/config.ts`
+- 修改：`src/core/migration.ts`
+- 测试：`test/commands/config-interactive.test.ts`
+- 测试：`test/core/migration-flow.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/commands/config-interactive.test.ts
@@ -1137,7 +1178,7 @@ import { describe, expect, test } from 'vitest';
 import { handleConfigInteractive } from '../../src/commands/config.js';
 
 describe('interactive config', () => {
-  test('refuses interactive config menu without TTY and suggests pure CLI commands', async () => {
+  test('无 TTY 时拒绝交互式配置管理并提示纯 CLI 命令', async () => {
     const result = await handleConfigInteractive({
       deps: {
         tty: { stdin: false, stdout: false }
@@ -1155,55 +1196,56 @@ describe('interactive config', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/commands/config-interactive.test.ts test/core/migration-flow.test.ts`
+运行：`npm test -- test/commands/config-interactive.test.ts test/core/migration-flow.test.ts`
 
-Expected: FAIL for missing interactive handler behavior.
+预期：测试失败，错误指出交互式处理器或迁移流程不存在。
 
-- [ ] **Step 3: Implement minimal code**
+- [ ] **步骤 3：实现最小代码**
 
-Implement interactive config menu using `selectFromShortList` and `pickFromLargeList`. When `/etc/mihomo/config.yaml` is a regular file, show the migration plan, ask explicit confirmation, back up the file, import it as `imported-<timestamp>.yaml`, validate it, replace config symlink, restart service, and show status.
+交互式 `mihomoctl config` 使用 `selectFromShortList()` 和 `pickFromLargeList()`。如果检测到 `/etc/mihomo/config.yaml` 是普通文件，显示迁移计划并要求明确确认；确认后备份普通文件，导入为 `imported-<timestamp>.yaml`，校验 imported profile，原子替换 `/etc/mihomo/config.yaml` symlink，重启 `mihomo.service`，最后显示 status。非 TTY 环境拒绝执行迁移。
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [ ] **步骤 4：运行测试确认 GREEN**
 
-Run: `npm test -- test/commands/config-interactive.test.ts test/core/migration-flow.test.ts`
+运行：`npm test -- test/commands/config-interactive.test.ts test/core/migration-flow.test.ts`
 
-Expected: PASS。
+预期：测试通过。
 
-- [ ] **Step 5: Typecheck, build, commit**
+- [ ] **步骤 5：类型检查、构建并提交**
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Commit:
+提交：
 
 ```bash
 git add src/commands/config.ts src/core/migration.ts test/commands/config-interactive.test.ts test/core/migration-flow.test.ts
 git commit -m "feat: add interactive config migration"
 ```
 
-## Task 14: README、CHANGELOG 和端到端 CLI 验证
+## 任务 14：README、CHANGELOG 和端到端 CLI 验证
 
-**Files:**
-- Modify: `README.md`
-- Modify: `CHANGELOG.md`
-- Test: `test/cli-e2e.test.ts`
+**文件：**
 
-- [ ] **Step 1: Write the failing tests**
+- 修改：`README.md`
+- 修改：`CHANGELOG.md`
+- 测试：`test/cli-e2e.test.ts`
+
+- [ ] **步骤 1：编写失败测试**
 
 ```ts
 // test/cli-e2e.test.ts
 import { describe, expect, test } from 'vitest';
 import { createProgram } from '../src/cli.js';
 
-describe('cli command registration', () => {
-  test('help includes all documented commands', () => {
+describe('CLI 命令注册', () => {
+  test('帮助信息包含所有顶层命令', () => {
     const help = createProgram().helpInformation();
 
     for (const command of ['status', 'node', 'service', 'config']) {
@@ -1211,7 +1253,7 @@ describe('cli command registration', () => {
     }
   });
 
-  test('config command includes documented subcommands', () => {
+  test('config 命令包含所有已设计子命令', () => {
     const configCommand = createProgram().commands.find((command) => command.name() === 'config');
 
     expect(configCommand?.commands.map((command) => command.name()).sort()).toEqual([
@@ -1225,35 +1267,35 @@ describe('cli command registration', () => {
 });
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [ ] **步骤 2：运行测试确认 RED**
 
-Run: `npm test -- test/cli-e2e.test.ts`
+运行：`npm test -- test/cli-e2e.test.ts`
 
-Expected: FAIL if command registration is incomplete.
+预期：如果命令注册不完整，测试失败。
 
-- [ ] **Step 3: Implement minimal documentation updates**
+- [ ] **步骤 3：更新中文文档**
 
-Update `README.md` with installed command behavior, symlink profile model, safe migration warning, examples for every pure CLI command, and development commands. Update `CHANGELOG.md` under `Unreleased` with the implemented features.
+更新 `README.md`，补充安装后的命令行为、symlink profile 模式、安全迁移警告、每个纯 CLI 命令示例和开发命令。更新 `CHANGELOG.md` 的 `Unreleased`，记录已实现能力。
 
-- [ ] **Step 4: Run full verification**
+- [ ] **步骤 4：运行完整验证**
 
-Run: `npm test`
+运行：`npm test`
 
-Expected: all tests PASS。
+预期：全部测试通过。
 
-Run: `npm run typecheck`
+运行：`npm run typecheck`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm run build`
+运行：`npm run build`
 
-Expected: exit 0。
+预期：退出码为 0。
 
-Run: `npm audit --audit-level=high`
+运行：`npm audit --audit-level=high`
 
-Expected: exit 0 or document exact advisory and why it does not affect local CLI runtime.
+预期：退出码为 0；如果失败，记录具体 advisory，并说明它是否影响本地 CLI 运行时。
 
-- [ ] **Step 5: Commit**
+- [ ] **步骤 5：提交**
 
 ```bash
 git add README.md CHANGELOG.md test/cli-e2e.test.ts
@@ -1265,10 +1307,17 @@ git commit -m "docs: document mihomoctl usage"
 - [ ] `npm test` 通过。
 - [ ] `npm run typecheck` 通过。
 - [ ] `npm run build` 通过。
-- [ ] `npm audit --audit-level=high` 通过或有明确风险说明。
+- [ ] `npm audit --audit-level=high` 通过，或有明确风险说明。
 - [ ] `rg -n "\\bany\\b" src test` 没有输出。
 - [ ] `find src -type f \( -name "*.test.ts" -o -name "*.spec.ts" \) -print` 没有输出。
 - [ ] `node dist/index.js --help` 显示 `mihomoctl`、`status`、`node`、`service`、`config`。
 - [ ] `node dist/index.js config --help` 显示 `list`、`add`、`use`、`delete`、`rename`。
 - [ ] 非 TTY 交互式命令返回中文错误，并提示对应纯 CLI 命令。
 - [ ] 测试没有写入真实 `/etc/mihomo`，没有调用真实 `systemctl`、`ss`、`mihomo` 或外部网络。
+
+## 实施方式
+
+计划确认后有两种实施方式：
+
+1. `superpowers:subagent-driven-development`：推荐。每个任务使用一个 fresh subagent 执行，我在任务间复核差异和验证输出。
+2. `superpowers:executing-plans`：在当前会话按任务顺序执行，适合需要持续人工观察的实现过程。
