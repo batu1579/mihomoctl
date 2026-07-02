@@ -20,37 +20,27 @@ import {
   handleServiceStatus,
   type ServiceCommandDependencies
 } from './commands/service.js';
+import {
+  handleConfigCommand,
+  handleConfigList,
+  handleConfigUse,
+  type ConfigCommandDependencies,
+  type ConfigCommandOptions
+} from './commands/config.js';
 import type { AppDependencies, FileSystemPort, OutputPort, ProcessPort, PromptPort } from './core/dependencies.js';
 import { formatError } from './ui/format.js';
 
-type PendingCommandName = 'config';
-type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & NodeCommandDependencies & Pick<AppDependencies, 'clock'>;
-type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<CliDependencies, 'fs' | 'fetch' | 'clock' | 'showStatus'>>;
+type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & NodeCommandDependencies & ConfigCommandDependencies;
+type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<
+  CliDependencies,
+  'fs' | 'fetch' | 'clock' | 'showStatus' | 'validateConfig' | 'restartService' | 'replaceSymlink'
+>>;
+interface ConfigDirOption {
+  dir?: string;
+}
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_FETCH_TIMEOUT_MS = 2500;
-
-class PendingCommandError extends Error {
-  readonly exitCode = 1;
-
-  constructor() {
-    super('命令尚未实现');
-  }
-}
-
-function registerPendingCommand(
-  program: Command,
-  name: PendingCommandName,
-  description: string,
-): void {
-  program
-    .command(name)
-    .description(description)
-    .action(() => {
-      process.stderr.write(`${formatError('命令尚未实现')}\n`);
-      throw new PendingCommandError();
-    });
-}
 
 export function createProgramWithDependencies(deps: CliDependencies): Command {
   const resolvedDeps = withDefaultShowStatus(deps);
@@ -65,7 +55,7 @@ export function createProgramWithDependencies(deps: CliDependencies): Command {
   registerStatusCommand(program, resolvedDeps);
   registerNodeCommand(program, resolvedDeps);
   registerServiceCommand(program, resolvedDeps);
-  registerPendingCommand(program, 'config', '管理 mihomo 配置文件');
+  registerConfigCommand(program, resolvedDeps);
 
   return program;
 }
@@ -165,6 +155,32 @@ function registerNodeCommand(program: Command, deps: CliDependencies): void {
     });
 }
 
+function registerConfigCommand(program: Command, deps: CliDependencies): void {
+  const config = program
+    .command('config')
+    .description('管理 mihomo 配置文件')
+    .action(async () => {
+      await handleConfigCommand(deps);
+    });
+
+  config
+    .command('list')
+    .description('列出 mihomo profile 配置')
+    .option('--dir <dir>', '覆盖 profiles 目录')
+    .action(async (options: ConfigDirOption) => {
+      await handleConfigList(deps, toConfigCommandOptions(options));
+    });
+
+  config
+    .command('use')
+    .description('切换到指定 mihomo profile 配置')
+    .argument('<fileName>', 'profile 文件名')
+    .option('--dir <dir>', '覆盖 profiles 目录')
+    .action(async (fileName: string, options: ConfigDirOption) => {
+      await handleConfigUse(deps, fileName, toConfigCommandOptions(options));
+    });
+}
+
 function registerStatusCommand(program: Command, deps: CliDependencies): void {
   program
     .command('status')
@@ -172,6 +188,16 @@ function registerStatusCommand(program: Command, deps: CliDependencies): void {
     .action(async () => {
       await handleStatusCommand(deps);
     });
+}
+
+function toConfigCommandOptions(options: ConfigDirOption): ConfigCommandOptions {
+  const result: ConfigCommandOptions = {};
+
+  if (options.dir !== undefined) {
+    result.dir = options.dir;
+  }
+
+  return result;
 }
 
 function withDefaultShowStatus(deps: CliDependencies): CliDependencies {
