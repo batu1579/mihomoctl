@@ -301,7 +301,7 @@ async function restartMihomoService(deps: ConfigUseDependencies): Promise<void> 
     fail(deps, result.error.code, result.error.message);
   }
 
-  if (hasBooleanOk(result)) {
+  if (hasBooleanOk(result) && !isResult(result)) {
     fail(deps, 'COMMAND_FAILED', '重启 mihomo.service 返回了无效结果');
   }
 }

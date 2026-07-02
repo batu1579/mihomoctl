@@ -338,6 +338,81 @@ describe('config use command', () => {
     expect(output.errorLines.join('\n')).toContain('重启 mihomo.service 失败：Access denied');
   });
 
+  test('重启返回成功结果时继续显示 status', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+
+    await handleConfigUse({
+      fs: createUseFs({
+        existingFiles: new Set([`${profilesDir}/korea.yaml`]),
+        operations
+      }),
+      process: createProcess(),
+      clock: fixedClock(),
+      output,
+      validateConfig: async () => {
+        operations.push('validate');
+        return ok(undefined);
+      },
+      restartService: async () => {
+        operations.push('restart');
+        return ok(undefined);
+      },
+      showStatus: async () => {
+        operations.push('status');
+      }
+    }, 'korea.yaml');
+
+    expect(operations).toEqual([
+      'validate',
+      'symlink /etc/mihomo/profiles/korea.yaml /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp',
+      'rename /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp /etc/mihomo/config.yaml',
+      'restart',
+      'status'
+    ]);
+    expect(output.errorLines).toEqual([]);
+  });
+
+  test('默认重启成功路径执行 systemctl restart 后继续显示 status', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const processCalls: string[][] = [];
+    const process: ProcessPort = {
+      execFile: async (command, args) => {
+        processCalls.push([command, ...args]);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+    };
+
+    await handleConfigUse({
+      fs: createUseFs({
+        existingFiles: new Set([`${profilesDir}/korea.yaml`]),
+        operations
+      }),
+      process,
+      clock: fixedClock(),
+      output,
+      validateConfig: async () => {
+        operations.push('validate');
+        return ok(undefined);
+      },
+      showStatus: async () => {
+        operations.push('status');
+      }
+    }, 'korea.yaml');
+
+    expect(processCalls).toEqual([
+      ['systemctl', 'restart', 'mihomo.service']
+    ]);
+    expect(operations).toEqual([
+      'validate',
+      'symlink /etc/mihomo/profiles/korea.yaml /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp',
+      'rename /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp /etc/mihomo/config.yaml',
+      'status'
+    ]);
+    expect(output.errorLines).toEqual([]);
+  });
+
   test('重启返回错误结果时输出错误且不显示 status', async () => {
     const output = createOutput();
     const operations: string[] = [];
