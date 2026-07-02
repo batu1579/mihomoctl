@@ -142,7 +142,7 @@ function parseSelectableNodes(payload: unknown, group: string): SelectableNodes 
   return {
     group,
     current,
-    nodes: nodeValues
+    nodes: [...nodeValues]
   };
 }
 

@@ -77,6 +77,43 @@ describe('mihomo API 节点管理', () => {
     });
   });
 
+  test('返回的候选节点不复用 mihomo JSON 数组引用', async () => {
+    const sourceNodes = [
+      '香港 01',
+      '日本 02'
+    ];
+    const payload: unknown = {
+      proxies: {
+        [DEFAULT_PROXY_GROUP]: {
+          type: 'Selector',
+          now: '香港 01',
+          all: sourceNodes
+        }
+      }
+    };
+    const fetch: FetchPort = {
+      fetch: async () => createResponse({
+        status: 200,
+        payload
+      })
+    };
+
+    const result = await listSelectableNodes(fetch);
+    sourceNodes.push('新加坡 03');
+
+    expect(result).toEqual({
+      ok: true,
+      value: {
+        group: DEFAULT_PROXY_GROUP,
+        current: '香港 01',
+        nodes: [
+          '香港 01',
+          '日本 02'
+        ]
+      }
+    });
+  });
+
   test('切换节点时发送编码后的策略组路径和 JSON 请求体', async () => {
     const requests: CapturedRequest[] = [];
     const fetch: FetchPort = {

@@ -73,23 +73,31 @@ function createResponse(options: {
 }
 
 function createProxyPayload(): unknown {
+  return createProxyPayloadWithNodes([
+    '香港 01',
+    '日本 02',
+    '新加坡 03',
+    '日本 04',
+    '美国 05',
+    'HK 01'
+  ]);
+}
+
+function createProxyPayloadWithNodes(nodes: readonly string[], current = '香港 01'): unknown {
   return {
     proxies: {
       [DEFAULT_PROXY_GROUP]: {
-        now: '香港 01',
-        all: [
-          '香港 01',
-          '日本 02',
-          '新加坡 03',
-          '日本 04',
-          '美国 05'
-        ]
+        now: current,
+        all: nodes
       }
     }
   };
 }
 
-function createFetch(status = 200): {
+function createFetch(
+  status = 200,
+  payload: unknown = createProxyPayload(),
+): {
   readonly fetch: FetchPort;
   readonly requests: readonly CapturedRequest[];
 } {
@@ -99,8 +107,34 @@ function createFetch(status = 200): {
       requests.push({ url: String(url), options });
       return createResponse({
         status,
-        payload: createProxyPayload()
+        payload
       });
+    }
+  };
+
+  return {
+    fetch,
+    requests
+  };
+}
+
+function createFetchSequence(responses: readonly FetchResponse[]): {
+  readonly fetch: FetchPort;
+  readonly requests: readonly CapturedRequest[];
+} {
+  const requests: CapturedRequest[] = [];
+  let index = 0;
+  const fetch: FetchPort = {
+    fetch: async (url, options) => {
+      requests.push({ url: String(url), options });
+      const response = responses[index];
+      index += 1;
+
+      if (response === undefined) {
+        throw new Error('缺少 fake fetch response');
+      }
+
+      return response;
     }
   };
 
@@ -170,15 +204,36 @@ describe('node command', () => {
     expect(text).not.toContain('新加坡 03');
   });
 
+  test('node list keyword 使用大小写不敏感包含式过滤', async () => {
+    const output = createOutput();
+    const { fetch } = createFetch();
+
+    await handleNodeList({
+      fetch,
+      output,
+      tty: { stdin: false, stdout: false },
+      prompt: createPrompt('香港 01')
+    }, 'hk');
+
+    const text = output.infoLines.join('\n');
+    expect(text).toContain('HK 01');
+    expect(text).not.toContain('香港 01（当前）');
+    expect(text).not.toContain('日本 02');
+  });
+
   test('node use 先校验存在再切换指定节点', async () => {
     const output = createOutput();
     const { fetch, requests } = createFetch();
+    let statusCalls = 0;
 
     await handleNodeUse({
       fetch,
       output,
       tty: { stdin: false, stdout: false },
-      prompt: createPrompt('日本 02')
+      prompt: createPrompt('日本 02'),
+      showStatus: async () => {
+        statusCalls += 1;
+      }
     }, '日本 02');
 
     expect(requests).toHaveLength(2);
@@ -187,23 +242,58 @@ describe('node command', () => {
     expect(requests[1]?.options?.method).toBe('PUT');
     expect(requests[1]?.options?.body).toBe(JSON.stringify({ name: '日本 02' }));
     expect(output.infoLines.join('\n')).toContain(`已将 ${DEFAULT_PROXY_GROUP} 切换到 日本 02`);
+    expect(statusCalls).toBe(1);
   });
 
   test('node use 遇到不存在节点时输出 NOT_FOUND 错误', async () => {
     const output = createOutput();
     const { fetch, requests } = createFetch();
+    let statusCalls = 0;
 
     await expect(handleNodeUse({
       fetch,
       output,
       tty: { stdin: false, stdout: false },
-      prompt: createPrompt('不存在节点')
+      prompt: createPrompt('不存在节点'),
+      showStatus: async () => {
+        statusCalls += 1;
+      }
     }, '不存在节点')).rejects.toMatchObject({ exitCode: 1 });
 
     expect(requests).toHaveLength(1);
     const text = output.errorLines.join('\n');
     expect(text).toContain('NOT_FOUND');
     expect(text).toContain('不存在节点');
+    expect(statusCalls).toBe(0);
+  });
+
+  test('node use 切换失败时不执行 status 回调', async () => {
+    const output = createOutput();
+    const { fetch, requests } = createFetchSequence([
+      createResponse({
+        status: 200,
+        payload: createProxyPayload()
+      }),
+      createResponse({
+        status: 500,
+        payload: {}
+      })
+    ]);
+    let statusCalls = 0;
+
+    await expect(handleNodeUse({
+      fetch,
+      output,
+      tty: { stdin: false, stdout: false },
+      prompt: createPrompt('日本 02'),
+      showStatus: async () => {
+        statusCalls += 1;
+      }
+    }, '日本 02')).rejects.toMatchObject({ exitCode: 1 });
+
+    expect(requests).toHaveLength(2);
+    expect(output.errorLines.join('\n')).toContain('COMMAND_FAILED');
+    expect(statusCalls).toBe(0);
   });
 
   test('node 无 TTY 时提示纯 CLI 替代命令', async () => {
@@ -226,22 +316,28 @@ describe('node command', () => {
   test('node 有 TTY 时搜索源返回完整过滤结果', async () => {
     const output = createOutput();
     const searches: CapturedSearch<string>[] = [];
-    const { fetch, requests } = createFetch();
+    const nodes = Array.from({ length: 16 }, (_, index) => `HK ${String(index + 1).padStart(2, '0')}`);
+    const { fetch, requests } = createFetch(200, createProxyPayloadWithNodes([
+      ...nodes,
+      '日本 02'
+    ], 'HK 01'));
+    let statusCalls = 0;
 
     await handleNodeCommand({
       fetch,
       output,
       tty: { stdin: true, stdout: true },
-      prompt: createCapturingPrompt('日本 02', searches)
+      prompt: createCapturingPrompt('HK 02', searches),
+      showStatus: async () => {
+        statusCalls += 1;
+      }
     });
 
     expect(searches).toHaveLength(1);
-    const choices = await searches[0]?.source('日本');
-    expect(choices?.map((choice) => choice.value)).toEqual([
-      '日本 02',
-      '日本 04'
-    ]);
+    const choices = await searches[0]?.source('hk');
+    expect(choices?.map((choice) => choice.value)).toEqual(nodes);
     expect(requests).toHaveLength(2);
-    expect(requests[1]?.options?.body).toBe(JSON.stringify({ name: '日本 02' }));
+    expect(requests[1]?.options?.body).toBe(JSON.stringify({ name: 'HK 02' }));
+    expect(statusCalls).toBe(1);
   });
 });

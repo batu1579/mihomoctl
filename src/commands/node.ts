@@ -11,6 +11,7 @@ export interface NodeCommandDependencies {
   output: OutputPort;
   tty: TtyPort;
   prompt: PromptPort;
+  showStatus?: () => Promise<void>;
 }
 
 export class NodeCommandError extends Error {
@@ -63,6 +64,7 @@ export async function handleNodeUse(
   }
 
   deps.output.info(`已将 ${selection.group} 切换到 ${nodeName}`);
+  await showStatusAfterSwitch(deps);
 }
 
 export async function handleNodeCommand(deps: NodeCommandDependencies): Promise<void> {
@@ -118,7 +120,8 @@ function filterNodes(nodes: readonly string[], keyword: string | undefined): rea
     return nodes;
   }
 
-  return nodes.filter((node) => node.includes(keyword));
+  const normalizedKeyword = keyword.toLowerCase();
+  return nodes.filter((node) => node.toLowerCase().includes(normalizedKeyword));
 }
 
 function formatNodeLine(node: string, current: string): string {
@@ -155,6 +158,13 @@ async function switchSelectedNode(
   }
 
   deps.output.info(`已将 ${selection.group} 切换到 ${nodeName}`);
+  await showStatusAfterSwitch(deps);
+}
+
+async function showStatusAfterSwitch(deps: NodeCommandDependencies): Promise<void> {
+  if (deps.showStatus !== undefined) {
+    await deps.showStatus();
+  }
 }
 
 function fail(deps: NodeCommandDependencies, code: AppErrorCode, message: string): never {

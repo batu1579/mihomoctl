@@ -25,7 +25,7 @@ import { formatError } from './ui/format.js';
 
 type PendingCommandName = 'config';
 type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & NodeCommandDependencies & Pick<AppDependencies, 'clock'>;
-type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<CliDependencies, 'fs' | 'fetch' | 'clock'>>;
+type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<CliDependencies, 'fs' | 'fetch' | 'clock' | 'showStatus'>>;
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_FETCH_TIMEOUT_MS = 2500;
@@ -53,6 +53,7 @@ function registerPendingCommand(
 }
 
 export function createProgramWithDependencies(deps: CliDependencies): Command {
+  const resolvedDeps = withDefaultShowStatus(deps);
   const program = new Command();
 
   program
@@ -61,9 +62,9 @@ export function createProgramWithDependencies(deps: CliDependencies): Command {
     .showHelpAfterError()
     .exitOverride();
 
-  registerStatusCommand(program, deps);
-  registerNodeCommand(program, deps);
-  registerServiceCommand(program, deps);
+  registerStatusCommand(program, resolvedDeps);
+  registerNodeCommand(program, resolvedDeps);
+  registerServiceCommand(program, resolvedDeps);
   registerPendingCommand(program, 'config', '管理 mihomo 配置文件');
 
   return program;
@@ -171,6 +172,19 @@ function registerStatusCommand(program: Command, deps: CliDependencies): void {
     .action(async () => {
       await handleStatusCommand(deps);
     });
+}
+
+function withDefaultShowStatus(deps: CliDependencies): CliDependencies {
+  if (deps.showStatus !== undefined) {
+    return deps;
+  }
+
+  return {
+    ...deps,
+    showStatus: async () => {
+      await handleStatusCommand(deps);
+    }
+  };
 }
 
 function createDefaultDependencies(): CliDependencies {
@@ -311,6 +325,7 @@ function createNodePromptPort(): PromptPort {
     select: async (message, choices) => select({ message, choices }),
     search: async (message, source) => search({
       message,
+      pageSize: 12,
       source: async (term: string | undefined) => source(term ?? '')
     }),
     confirm: async () => {
