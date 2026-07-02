@@ -1,8 +1,21 @@
-import { Command, CommanderError } from 'commander';
+import { execFile, type ExecFileOptions } from 'node:child_process';
+import { promisify } from 'node:util';
+import { Command } from 'commander';
+import { select } from '@inquirer/prompts';
 
+import {
+  handleServiceAction,
+  handleServiceCommand,
+  handleServiceStatus,
+  type ServiceCommandDependencies
+} from './commands/service.js';
+import type { OutputPort, ProcessPort, PromptPort } from './core/dependencies.js';
 import { formatError } from './ui/format.js';
 
-type PendingCommandName = 'status' | 'node' | 'service' | 'config';
+type PendingCommandName = 'status' | 'node' | 'config';
+type CliDependencies = ServiceCommandDependencies;
+
+const execFileAsync = promisify(execFile);
 
 class PendingCommandError extends Error {
   readonly exitCode = 1;
@@ -10,10 +23,6 @@ class PendingCommandError extends Error {
   constructor() {
     super('命令尚未实现');
   }
-}
-
-function isPendingCommandError(error: unknown): error is PendingCommandError {
-  return error instanceof PendingCommandError;
 }
 
 function registerPendingCommand(
@@ -30,7 +39,7 @@ function registerPendingCommand(
     });
 }
 
-export function createProgram(): Command {
+export function createProgramWithDependencies(deps: CliDependencies): Command {
   const program = new Command();
 
   program
@@ -41,10 +50,14 @@ export function createProgram(): Command {
 
   registerPendingCommand(program, 'status', '查看 mihomo 运行状态');
   registerPendingCommand(program, 'node', '管理代理节点选择');
-  registerPendingCommand(program, 'service', '管理 mihomo systemd 服务');
+  registerServiceCommand(program, deps);
   registerPendingCommand(program, 'config', '管理 mihomo 配置文件');
 
   return program;
+}
+
+export function createProgram(deps?: CliDependencies): Command {
+  return createProgramWithDependencies(deps ?? createDefaultDependencies());
 }
 
 export async function main(
@@ -59,11 +72,7 @@ export async function main(
     await program.parseAsync([...argv], { from: 'node' });
     return 0;
   } catch (error: unknown) {
-    if (isPendingCommandError(error)) {
-      return error.exitCode;
-    }
-
-    if (error instanceof CommanderError) {
+    if (hasExitCode(error)) {
       return error.exitCode;
     }
 
@@ -71,4 +80,161 @@ export async function main(
     process.stderr.write(`${formatError(message)}\n`);
     return 1;
   }
+}
+
+function registerServiceCommand(program: Command, deps: CliDependencies): void {
+  const service = program
+    .command('service')
+    .description('管理 mihomo systemd 服务')
+    .action(async () => {
+      await handleServiceCommand(deps);
+    });
+
+  service
+    .command('status')
+    .description('查看 mihomo systemd 服务状态')
+    .action(async () => {
+      await handleServiceStatus(deps);
+    });
+
+  service
+    .command('on')
+    .description('启用并启动 mihomo systemd 服务')
+    .action(async () => {
+      await handleServiceAction(deps, 'on');
+    });
+
+  service
+    .command('off')
+    .description('停用并停止 mihomo systemd 服务')
+    .action(async () => {
+      await handleServiceAction(deps, 'off');
+    });
+
+  service
+    .command('restart')
+    .description('重启 mihomo systemd 服务')
+    .action(async () => {
+      await handleServiceAction(deps, 'restart');
+    });
+}
+
+function createDefaultDependencies(): CliDependencies {
+  return {
+    process: createNodeProcessPort(),
+    output: createNodeOutputPort(),
+    tty: {
+      stdin: process.stdin.isTTY === true,
+      stdout: process.stdout.isTTY === true
+    },
+    prompt: createNodePromptPort()
+  };
+}
+
+function createNodeProcessPort(): ProcessPort {
+  return {
+    execFile: async (command, args, options) => {
+      const nodeOptions = createExecFileOptions(options);
+
+      try {
+        const result = await execFileAsync(command, [...args], nodeOptions);
+        return {
+          exitCode: 0,
+          stdout: textFromExecOutput(result.stdout),
+          stderr: textFromExecOutput(result.stderr)
+        };
+      } catch (error: unknown) {
+        const failure = toExecFileFailure(error);
+        return {
+          exitCode: exitCodeFromFailure(failure),
+          stdout: textFromExecOutput(failure.stdout),
+          stderr: textFromExecOutput(failure.stderr) || failure.message
+        };
+      }
+    }
+  };
+}
+
+function createNodeOutputPort(): OutputPort {
+  return {
+    info: (message) => {
+      process.stdout.write(`${message}\n`);
+    },
+    warn: (message) => {
+      process.stderr.write(`${message}\n`);
+    },
+    error: (message) => {
+      process.stderr.write(`${formatError(message)}\n`);
+    },
+    write: (message) => {
+      process.stdout.write(message);
+    }
+  };
+}
+
+function createNodePromptPort(): PromptPort {
+  return {
+    select: async (message, choices) => select({ message, choices }),
+    search: async () => {
+      throw new Error('search prompt 尚未实现');
+    },
+    confirm: async () => {
+      throw new Error('confirm prompt 尚未实现');
+    }
+  };
+}
+
+function createExecFileOptions(options: Parameters<ProcessPort['execFile']>[2]): ExecFileOptions {
+  const nodeOptions: ExecFileOptions = {
+    encoding: 'utf8'
+  };
+
+  if (options?.cwd !== undefined) {
+    nodeOptions.cwd = options.cwd;
+  }
+
+  if (options?.env !== undefined) {
+    nodeOptions.env = { ...options.env };
+  }
+
+  return nodeOptions;
+}
+
+interface ExecFileFailure extends Error {
+  readonly code?: string | number;
+  readonly stdout?: string | Buffer;
+  readonly stderr?: string | Buffer;
+}
+
+function toExecFileFailure(error: unknown): ExecFileFailure {
+  if (error instanceof Error) {
+    return error as ExecFileFailure;
+  }
+
+  return new Error(String(error));
+}
+
+function exitCodeFromFailure(error: ExecFileFailure): number {
+  return typeof error.code === 'number' ? error.code : 1;
+}
+
+function textFromExecOutput(output: string | Buffer | undefined): string {
+  if (output === undefined) {
+    return '';
+  }
+
+  return Buffer.isBuffer(output) ? output.toString('utf8') : output;
+}
+
+interface ExitCodeError {
+  readonly exitCode: number;
+}
+
+function hasExitCode(error: unknown): error is ExitCodeError {
+  if (typeof error !== 'object' || error === null || !('exitCode' in error)) {
+    return false;
+  }
+
+  const candidate = error as { readonly exitCode?: unknown };
+  return typeof candidate.exitCode === 'number';
 }
