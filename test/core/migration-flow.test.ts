@@ -74,6 +74,40 @@ function createMigrationFs(operations: string[]): ExecuteConfigMigrationDependen
   };
 }
 
+function createFailingMigrationFs(options: {
+  readonly operations: string[];
+  readonly failAt: 'backup' | 'read' | 'write';
+}): ExecuteConfigMigrationDependencies['fs'] {
+  const fs = createMigrationFs(options.operations);
+
+  return {
+    ...fs,
+    copyFile: async (source: string, destination: string) => {
+      options.operations.push(`backup ${source} ${destination}`);
+
+      if (options.failAt === 'backup') {
+        throw new Error('copy failed');
+      }
+    },
+    readFile: async (path: string) => {
+      options.operations.push(`read ${path}`);
+
+      if (options.failAt === 'read') {
+        throw new Error('read failed');
+      }
+
+      return 'proxies: []\n';
+    },
+    writeFile: async (path: string) => {
+      options.operations.push(`write ${path}`);
+
+      if (options.failAt === 'write') {
+        throw new Error('write failed');
+      }
+    }
+  };
+}
+
 function createProcess(): ProcessPort {
   return {
     execFile: async () => ({ exitCode: 0, stdout: '', stderr: '' })
@@ -82,11 +116,15 @@ function createProcess(): ProcessPort {
 
 function createDeps(options: {
   readonly operations: string[];
+  readonly fs?: ExecuteConfigMigrationDependencies['fs'];
   readonly validateResult?: Result<void>;
   readonly replaceError?: Error;
+  readonly normalizeError?: Error;
+  readonly restartResult?: Result<unknown>;
+  readonly statusResult?: Result<unknown>;
 }): ExecuteConfigMigrationDependencies {
   return {
-    fs: createMigrationFs(options.operations),
+    fs: options.fs ?? createMigrationFs(options.operations),
     process: createProcess(),
     clock: {
       now: () => new Date('2026-07-02T00:00:00.000Z')
@@ -104,9 +142,18 @@ function createDeps(options: {
     },
     restartService: async () => {
       options.operations.push('restart');
+      return options.restartResult;
     },
     showStatus: async () => {
       options.operations.push('status');
+      return options.statusResult;
+    },
+    normalizeConfig: (yamlText: string) => {
+      if (options.normalizeError !== undefined) {
+        throw options.normalizeError;
+      }
+
+      return `${yamlText.trim()}\nexternal-controller: 127.0.0.1:9090\n`;
     }
   };
 }
@@ -187,6 +234,141 @@ describe('migration flow', () => {
       'write /etc/mihomo/profiles/imported-20260702000000000.yaml',
       'validate /etc/mihomo/profiles/imported-20260702000000000.yaml true',
       'replace /etc/mihomo/config.yaml /etc/mihomo/profiles/imported-20260702000000000.yaml'
+    ]);
+  });
+
+  test('备份失败时短路且不读取 active config', async () => {
+    const operations: string[] = [];
+
+    const result = await executeConfigMigration(createPlan(), createDeps({
+      operations,
+      fs: createFailingMigrationFs({ operations, failAt: 'backup' })
+    }));
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: 'COMMAND_FAILED',
+        message: '备份 active config 失败：copy failed'
+      }
+    });
+    expect(operations).toEqual([
+      'backup /etc/mihomo/config.yaml /etc/mihomo/config.yaml.mihomoctl-20260702000000000.bak'
+    ]);
+  });
+
+  test('读取 active config 失败时短路且不写入 imported profile', async () => {
+    const operations: string[] = [];
+
+    const result = await executeConfigMigration(createPlan(), createDeps({
+      operations,
+      fs: createFailingMigrationFs({ operations, failAt: 'read' })
+    }));
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: 'COMMAND_FAILED',
+        message: '读取 active config 失败：read failed'
+      }
+    });
+    expect(operations).toEqual([
+      'backup /etc/mihomo/config.yaml /etc/mihomo/config.yaml.mihomoctl-20260702000000000.bak',
+      'read /etc/mihomo/config.yaml'
+    ]);
+  });
+
+  test('补齐 YAML 失败时短路且不写入 imported profile', async () => {
+    const operations: string[] = [];
+
+    const result = await executeConfigMigration(createPlan(), createDeps({
+      operations,
+      normalizeError: new Error('yaml parse failed')
+    }));
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        message: 'mihomo 配置解析失败：yaml parse failed'
+      }
+    });
+    expect(operations).toEqual([
+      'backup /etc/mihomo/config.yaml /etc/mihomo/config.yaml.mihomoctl-20260702000000000.bak',
+      'read /etc/mihomo/config.yaml'
+    ]);
+  });
+
+  test('写入 imported profile 失败时短路且不校验', async () => {
+    const operations: string[] = [];
+
+    const result = await executeConfigMigration(createPlan(), createDeps({
+      operations,
+      fs: createFailingMigrationFs({ operations, failAt: 'write' })
+    }));
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: 'COMMAND_FAILED',
+        message: '写入 imported profile 失败：write failed'
+      }
+    });
+    expect(operations).toEqual([
+      'backup /etc/mihomo/config.yaml /etc/mihomo/config.yaml.mihomoctl-20260702000000000.bak',
+      'read /etc/mihomo/config.yaml',
+      'write /etc/mihomo/profiles/imported-20260702000000000.yaml'
+    ]);
+  });
+
+  test('重启失败时不显示 status', async () => {
+    const operations: string[] = [];
+
+    const result = await executeConfigMigration(createPlan(), createDeps({
+      operations,
+      restartResult: err('COMMAND_FAILED', 'systemctl restart mihomo.service 执行失败：exitCode 1')
+    }));
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: 'COMMAND_FAILED',
+        message: 'systemctl restart mihomo.service 执行失败：exitCode 1'
+      }
+    });
+    expect(operations).toEqual([
+      'backup /etc/mihomo/config.yaml /etc/mihomo/config.yaml.mihomoctl-20260702000000000.bak',
+      'read /etc/mihomo/config.yaml',
+      'write /etc/mihomo/profiles/imported-20260702000000000.yaml',
+      'validate /etc/mihomo/profiles/imported-20260702000000000.yaml true',
+      'replace /etc/mihomo/config.yaml /etc/mihomo/profiles/imported-20260702000000000.yaml',
+      'restart'
+    ]);
+  });
+
+  test('显示 status 失败时返回错误', async () => {
+    const operations: string[] = [];
+
+    const result = await executeConfigMigration(createPlan(), createDeps({
+      operations,
+      statusResult: err('COMMAND_FAILED', 'status failed')
+    }));
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: 'COMMAND_FAILED',
+        message: 'status failed'
+      }
+    });
+    expect(operations).toEqual([
+      'backup /etc/mihomo/config.yaml /etc/mihomo/config.yaml.mihomoctl-20260702000000000.bak',
+      'read /etc/mihomo/config.yaml',
+      'write /etc/mihomo/profiles/imported-20260702000000000.yaml',
+      'validate /etc/mihomo/profiles/imported-20260702000000000.yaml true',
+      'replace /etc/mihomo/config.yaml /etc/mihomo/profiles/imported-20260702000000000.yaml',
+      'restart',
+      'status'
     ]);
   });
 });

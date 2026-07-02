@@ -11,7 +11,7 @@ import {
   replaceActiveConfigSymlink,
   type ReplaceActiveConfigSymlinkOptions
 } from '../core/symlink.js';
-import { filterChoices, pickFromLargeList, selectFromShortList } from '../ui/pick.js';
+import { pickFromLargeList, selectFromShortList } from '../ui/pick.js';
 
 const APP_ERROR_CODES = new Set<AppErrorCode>([
   'CONFIG_NOT_SYMLINK',
@@ -346,13 +346,19 @@ async function runInteractiveConfigMenu(
   deps: ConfigInteractiveDependencies,
   options: ConfigCommandOptions
 ): Promise<Result<void>> {
-  const selectedResult = await selectFromShortList({
-    tty: deps.tty,
-    message: '选择 config 操作',
-    choices: CONFIG_MENU_CHOICES,
-    alternativeCommandText: 'mihomoctl config list/use/add/delete/rename',
-    selectPrompt: async (config) => deps.prompt.select(config.message, CONFIG_MENU_CHOICES)
-  });
+  let selectedResult: Result<ConfigInteractiveAction>;
+
+  try {
+    selectedResult = await selectFromShortList({
+      tty: deps.tty,
+      message: '选择 config 操作',
+      choices: CONFIG_MENU_CHOICES,
+      alternativeCommandText: 'mihomoctl config list/use/add/delete/rename',
+      selectPrompt: async (config) => deps.prompt.select(config.message, CONFIG_MENU_CHOICES)
+    });
+  } catch (error: unknown) {
+    return err('COMMAND_FAILED', `选择 config 操作失败：${messageFromUnknown(error)}`);
+  }
 
   if (!selectedResult.ok) {
     return selectedResult;
@@ -403,17 +409,24 @@ async function runInteractiveUse(
     return err('NOT_FOUND', '未找到可用 profile，请先使用 mihomoctl config add <subscriptionUrl> --name <fileName>。');
   }
 
-  const selectedResult = await pickFromLargeList({
-    tty: deps.tty,
-    message: '选择要启用的 profile',
-    choices: profilesResult.value,
-    alternativeCommandText: 'mihomoctl config use <fileName>',
-    pageSize: 12,
-    searchPrompt: async (config) => deps.prompt.search(
-      config.message,
-      (term) => filterChoices(profilesResult.value, term)
-    )
-  });
+  let selectedResult: Result<string>;
+
+  try {
+    selectedResult = await pickFromLargeList({
+      tty: deps.tty,
+      message: '选择要启用的 profile',
+      choices: profilesResult.value,
+      alternativeCommandText: 'mihomoctl config use <fileName>',
+      pageSize: 12,
+      searchPrompt: async (config) => deps.prompt.search(
+        config.message,
+        config.source,
+        { pageSize: config.pageSize }
+      )
+    });
+  } catch (error: unknown) {
+    return err('COMMAND_FAILED', `选择 profile 失败：${messageFromUnknown(error)}`);
+  }
 
   if (!selectedResult.ok) {
     return selectedResult;

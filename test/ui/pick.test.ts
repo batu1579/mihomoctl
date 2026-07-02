@@ -141,9 +141,7 @@ describe('pickFromLargeList', () => {
     expect(capturedConfig.pageSize).toBeGreaterThanOrEqual(10);
     expect(capturedConfig.pageSize).toBeLessThanOrEqual(15);
 
-    const sourceResult = await capturedConfig.source('hk', {
-      signal: new AbortController().signal
-    });
+    const sourceResult = await capturedConfig.source('hk');
 
     expect(sourceResult).toHaveLength(80);
   });

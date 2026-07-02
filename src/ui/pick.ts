@@ -4,7 +4,12 @@ import { err, ok, type Result } from '../core/result.js';
 
 export const DEFAULT_PICK_PAGE_SIZE = 12;
 
-export type SearchPromptConfig<T> = Parameters<typeof inquirerSearch<T>>[0];
+export interface SearchPromptConfig<T> {
+  readonly message: string;
+  readonly pageSize: number;
+  readonly source: (term: string) => readonly PromptChoice<T>[] | Promise<readonly PromptChoice<T>[]>;
+}
+
 export type SelectPromptConfig<T> = Parameters<typeof inquirerSelect<T>>[0];
 export type SearchPrompt<T> = (config: SearchPromptConfig<T>) => Promise<T>;
 export type SelectPrompt<T> = (config: SelectPromptConfig<T>) => Promise<T>;
@@ -62,14 +67,22 @@ export async function pickFromLargeList<T>(
     return ttyResult;
   }
 
-  const prompt = options.searchPrompt ?? inquirerSearch;
-  const value = await prompt<T>({
+  const prompt = options.searchPrompt ?? defaultSearchPrompt;
+  const value = await prompt({
     message: options.message,
     pageSize: options.pageSize ?? DEFAULT_PICK_PAGE_SIZE,
-    source: (term: string | undefined) => filterChoices(options.choices, term ?? '')
+    source: (term: string) => filterChoices(options.choices, term)
   });
 
   return ok(value);
+}
+
+async function defaultSearchPrompt<T>(config: SearchPromptConfig<T>): Promise<T> {
+  return inquirerSearch<T>({
+    message: config.message,
+    pageSize: config.pageSize,
+    source: async (term: string | undefined) => config.source(term ?? '')
+  });
 }
 
 export async function selectFromShortList<T>(

@@ -437,9 +437,9 @@ function createNodeOutputPort(): OutputPort {
 function createNodePromptPort(): PromptPort {
   return {
     select: async (message, choices) => select({ message, choices }),
-    search: async (message, source) => search({
+    search: async (message, source, options) => search({
       message,
-      pageSize: 12,
+      pageSize: options?.pageSize ?? 12,
       source: async (term: string | undefined) => source(term ?? '')
     }),
     confirm: async (message, defaultValue) => confirm({

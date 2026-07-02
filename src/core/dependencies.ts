@@ -82,11 +82,16 @@ export interface PromptChoice<T> {
   description?: string;
 }
 
+export interface PromptSearchOptions {
+  pageSize?: number;
+}
+
 export interface PromptPort {
   select<T>(message: string, choices: readonly PromptChoice<T>[]): Promise<T>;
   search<T>(
     message: string,
-    source: (term: string) => Promise<readonly PromptChoice<T>[]> | readonly PromptChoice<T>[]
+    source: (term: string) => Promise<readonly PromptChoice<T>[]> | readonly PromptChoice<T>[],
+    options?: PromptSearchOptions
   ): Promise<T>;
   confirm(message: string, defaultValue?: boolean): Promise<boolean>;
 }
