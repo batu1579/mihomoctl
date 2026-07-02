@@ -23,6 +23,7 @@ interface UseFsOptions {
   readonly existingFiles: ReadonlySet<string>;
   readonly yamlByPath?: ReadonlyMap<string, string>;
   readonly operations?: string[];
+  readonly activeConfigIsSymlink?: boolean;
 }
 
 const activeConfigPath = '/etc/mihomo/config.yaml';
@@ -78,7 +79,7 @@ function createUseFs(options: UseFsOptions) {
     readdir: async () => ['korea.yaml'],
     lstat: async (path: string) => {
       if (path === activeConfigPath) {
-        return stat({ symlink: true });
+        return stat({ symlink: options.activeConfigIsSymlink ?? true });
       }
 
       return stat({ file: options.existingFiles.has(path) });
@@ -166,6 +167,37 @@ describe('config use command', () => {
       'status'
     ]);
     expect(output.errorLines).toEqual([]);
+  });
+
+  test('active config 不是 symlink 时不执行切换流程', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const targetPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigUse({
+      fs: createUseFs({
+        existingFiles: new Set([targetPath]),
+        activeConfigIsSymlink: false,
+        operations
+      }),
+      process: createProcess(),
+      clock: fixedClock(),
+      output,
+      validateConfig: async () => {
+        operations.push('validate');
+        return ok(undefined);
+      },
+      restartService: async () => {
+        operations.push('restart');
+      },
+      showStatus: async () => {
+        operations.push('status');
+      }
+    }, 'korea.yaml')).rejects.toMatchObject({ exitCode: 1, code: 'CONFIG_NOT_SYMLINK' });
+
+    expect(operations).toEqual([]);
+    expect(output.errorLines.join('\n')).toContain('CONFIG_NOT_SYMLINK');
+    expect(output.errorLines.join('\n')).toContain('/etc/mihomo/config.yaml 必须是 symlink');
   });
 
   test('目标不存在时返回错误且不替换 symlink', async () => {
@@ -304,6 +336,77 @@ describe('config use command', () => {
     ]);
     expect(output.errorLines.join('\n')).toContain('COMMAND_FAILED');
     expect(output.errorLines.join('\n')).toContain('重启 mihomo.service 失败：Access denied');
+  });
+
+  test('重启返回错误结果时输出错误且不显示 status', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+
+    await expect(handleConfigUse({
+      fs: createUseFs({
+        existingFiles: new Set([`${profilesDir}/korea.yaml`]),
+        operations
+      }),
+      process: createProcess(),
+      clock: fixedClock(),
+      output,
+      validateConfig: async () => {
+        operations.push('validate');
+        return ok(undefined);
+      },
+      restartService: async () => {
+        operations.push('restart');
+        return err('COMMAND_FAILED', 'restart failed');
+      },
+      showStatus: async () => {
+        operations.push('status');
+      }
+    }, 'korea.yaml')).rejects.toMatchObject({ exitCode: 1, code: 'COMMAND_FAILED' });
+
+    expect(operations).toEqual([
+      'validate',
+      'symlink /etc/mihomo/profiles/korea.yaml /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp',
+      'rename /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp /etc/mihomo/config.yaml',
+      'restart'
+    ]);
+    expect(output.errorLines.join('\n')).toContain('COMMAND_FAILED');
+    expect(output.errorLines.join('\n')).toContain('restart failed');
+  });
+
+  test('重启返回不完整结果时输出包装错误且不显示 status', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const malformedRestartResult = { ok: false } as unknown as Result<unknown>;
+
+    await expect(handleConfigUse({
+      fs: createUseFs({
+        existingFiles: new Set([`${profilesDir}/korea.yaml`]),
+        operations
+      }),
+      process: createProcess(),
+      clock: fixedClock(),
+      output,
+      validateConfig: async () => {
+        operations.push('validate');
+        return ok(undefined);
+      },
+      restartService: async () => {
+        operations.push('restart');
+        return malformedRestartResult;
+      },
+      showStatus: async () => {
+        operations.push('status');
+      }
+    }, 'korea.yaml')).rejects.toMatchObject({ exitCode: 1, code: 'COMMAND_FAILED' });
+
+    expect(operations).toEqual([
+      'validate',
+      'symlink /etc/mihomo/profiles/korea.yaml /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp',
+      'rename /etc/mihomo/.config.yaml.mihomoctl-20260702000000000.tmp /etc/mihomo/config.yaml',
+      'restart'
+    ]);
+    expect(output.errorLines.join('\n')).toContain('COMMAND_FAILED');
+    expect(output.errorLines.join('\n')).toContain('重启 mihomo.service 返回了无效结果');
   });
 
   test('CLI program 能解析 config list 和 config use 并显示 config 帮助', async () => {

@@ -9,11 +9,24 @@ import {
   type ReplaceActiveConfigSymlinkOptions
 } from '../core/symlink.js';
 
+const APP_ERROR_CODES = new Set<AppErrorCode>([
+  'CONFIG_NOT_SYMLINK',
+  'TTY_REQUIRED',
+  'VALIDATION_FAILED',
+  'ACTIVE_PROFILE_DELETE_FORBIDDEN',
+  'NOT_FOUND',
+  'COMMAND_FAILED'
+]);
+
 type ConfigListFileSystem = Pick<FileSystemPort, 'readdir' | 'realpath' | 'lstat'>;
 type ConfigUseFileSystem = Pick<
   FileSystemPort,
   'lstat' | 'readFile' | 'symlink' | 'rename' | 'rm' | 'mkdir' | 'writeFile' | 'mkdtemp'
 >;
+type ActiveConfigSymlinkDependencies = {
+  fs: Pick<FileSystemPort, 'lstat'>;
+  output: OutputPort;
+};
 type RestartService = () => Promise<Result<unknown> | void>;
 type ValidateConfig = (yamlText: string, targetProfilePath: string) => Promise<Result<void>>;
 type ReplaceSymlink = (options: ReplaceActiveConfigSymlinkOptions) => Promise<void>;
@@ -72,6 +85,10 @@ export async function handleConfigList(
 
     deps.output.info(formatConfigList(result.profiles, result.activeProfileInProfilesDir, result.activeProfilePath));
   } catch (error: unknown) {
+    if (isConfigNotSymlinkError(error, activeConfigPath)) {
+      fail(deps, 'CONFIG_NOT_SYMLINK', `${activeConfigPath} 必须是 symlink`);
+    }
+
     fail(deps, 'COMMAND_FAILED', `读取 mihomo 配置列表失败：${messageFromUnknown(error)}`);
   }
 }
@@ -86,6 +103,7 @@ export async function handleConfigUse(
   const targetProfilePath = resolveTargetProfilePath(deps, profilesDir, fileName);
 
   await assertTargetProfileFile(deps, fileName, targetProfilePath);
+  await assertActiveConfigSymlink(deps, activeConfigPath);
   const yamlText = await readTargetYaml(deps, fileName, targetProfilePath);
   await validateTargetConfig(deps, yamlText, targetProfilePath);
   await replaceActiveSymlink(deps, activeConfigPath, targetProfilePath);
@@ -124,7 +142,7 @@ function resolveActiveConfigPath(options: ConfigCommandOptions | undefined): str
 }
 
 async function assertActiveConfigSymlink(
-  deps: ConfigListDependencies,
+  deps: ActiveConfigSymlinkDependencies,
   activeConfigPath: string,
 ): Promise<void> {
   try {
@@ -282,6 +300,10 @@ async function restartMihomoService(deps: ConfigUseDependencies): Promise<void> 
   if (isResult(result) && !result.ok) {
     fail(deps, result.error.code, result.error.message);
   }
+
+  if (hasBooleanOk(result)) {
+    fail(deps, 'COMMAND_FAILED', '重启 mihomo.service 返回了无效结果');
+  }
 }
 
 async function showStatus(deps: ConfigUseDependencies): Promise<void> {
@@ -302,7 +324,42 @@ function isResult(value: Result<unknown> | void): value is Result<unknown> {
   }
 
   const candidate = value as { readonly ok: unknown };
-  return typeof candidate.ok === 'boolean';
+
+  if (candidate.ok === true) {
+    return 'value' in value;
+  }
+
+  if (candidate.ok !== false || !('error' in value)) {
+    return false;
+  }
+
+  const errorCandidate = value.error;
+  if (typeof errorCandidate !== 'object' || errorCandidate === null) {
+    return false;
+  }
+
+  const error = errorCandidate as {
+    readonly code?: unknown;
+    readonly message?: unknown;
+  };
+
+  return isAppErrorCode(error.code) && typeof error.message === 'string';
+}
+
+function hasBooleanOk(value: Result<unknown> | void): boolean {
+  if (typeof value !== 'object' || value === null || !('ok' in value)) {
+    return false;
+  }
+
+  return typeof value.ok === 'boolean';
+}
+
+function isAppErrorCode(value: unknown): value is AppErrorCode {
+  return typeof value === 'string' && APP_ERROR_CODES.has(value as AppErrorCode);
+}
+
+function isConfigNotSymlinkError(error: unknown, activeConfigPath: string): boolean {
+  return messageFromUnknown(error) === `${activeConfigPath} 必须是 symlink`;
 }
 
 function fail(

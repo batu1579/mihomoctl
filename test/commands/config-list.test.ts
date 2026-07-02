@@ -51,13 +51,20 @@ function createListFs(options: {
   activeTarget: string;
   regularFiles: ReadonlySet<string>;
   activeConfigIsSymlink?: boolean;
+  activeConfigSymlinkChecks?: readonly boolean[];
 }) {
+  let activeConfigCheckIndex = 0;
+
   return {
     readdir: async () => options.entries,
     realpath: async (path: string) => path === activeConfigPath ? options.activeTarget : path,
     lstat: async (path: string) => {
       if (path === activeConfigPath) {
-        return stat({ symlink: options.activeConfigIsSymlink ?? true });
+        const symlink = options.activeConfigSymlinkChecks?.[activeConfigCheckIndex]
+          ?? options.activeConfigIsSymlink
+          ?? true;
+        activeConfigCheckIndex += 1;
+        return stat({ symlink });
       }
 
       return stat({ file: options.regularFiles.has(path) });
@@ -115,6 +122,25 @@ describe('config list command', () => {
         activeTarget: `${profilesDir}/korea.yaml`,
         regularFiles: new Set([`${profilesDir}/korea.yaml`]),
         activeConfigIsSymlink: false
+      }),
+      output
+    })).rejects.toMatchObject({ exitCode: 1, code: 'CONFIG_NOT_SYMLINK' });
+
+    const text = output.errorLines.join('\n');
+    expect(text).toContain('CONFIG_NOT_SYMLINK');
+    expect(text).toContain('/etc/mihomo/config.yaml 必须是 symlink');
+    expect(output.infoLines).toEqual([]);
+  });
+
+  test('内部检查发现 active config 不是 symlink 时仍输出 CONFIG_NOT_SYMLINK', async () => {
+    const output = createOutput();
+
+    await expect(handleConfigList({
+      fs: createListFs({
+        entries: ['korea.yaml'],
+        activeTarget: `${profilesDir}/korea.yaml`,
+        regularFiles: new Set([`${profilesDir}/korea.yaml`]),
+        activeConfigSymlinkChecks: [true, false]
       }),
       output
     })).rejects.toMatchObject({ exitCode: 1, code: 'CONFIG_NOT_SYMLINK' });
