@@ -59,6 +59,22 @@ async function parseServiceCommand(
   await program.parseAsync(['node', 'mihomoctl', ...args], { from: 'node' });
 }
 
+async function parseServiceCommandWithTty(
+  args: readonly string[],
+  process: ProcessPort,
+  output: CapturedOutput,
+  selected: ServiceAction,
+): Promise<void> {
+  const program = createProgram({
+    process,
+    output,
+    tty: { stdin: true, stdout: true },
+    prompt: createPrompt(selected)
+  });
+
+  await program.parseAsync(['node', 'mihomoctl', ...args], { from: 'node' });
+}
+
 describe('service command', () => {
   test('service status 输出中文状态摘要', async () => {
     const calls: string[][] = [];
@@ -129,5 +145,49 @@ describe('service command', () => {
     expect(message).toContain('mihomoctl service on');
     expect(message).toContain('mihomoctl service off');
     expect(message).toContain('mihomoctl service restart');
+  });
+
+  test('service action 失败时输出错误并返回非 0', async () => {
+    const output = createOutput();
+    const process: ProcessPort = {
+      execFile: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Access denied\n'
+      })
+    };
+    const program = createProgram({
+      process,
+      output,
+      tty: { stdin: false, stdout: false },
+      prompt: createPrompt('status')
+    });
+
+    await expect(program.parseAsync(['node', 'mihomoctl', 'service', 'restart'], { from: 'node' }))
+      .rejects.toMatchObject({ exitCode: 1 });
+
+    const errorText = output.errorLines.join('\n');
+    expect(errorText).toContain('COMMAND_FAILED');
+    expect(errorText).toContain('systemctl restart mihomo.service');
+    expect(errorText).toContain('Access denied');
+    expect(output.infoLines.join('\n')).not.toContain('已重启');
+  });
+
+  test('service 有 TTY 时通过 prompt 选择动作并执行', async () => {
+    const calls: string[][] = [];
+    const output = createOutput();
+    const process: ProcessPort = {
+      execFile: async (command, args) => {
+        calls.push([command, ...args]);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+    };
+
+    await parseServiceCommandWithTty(['service'], process, output, 'restart');
+
+    expect(calls).toEqual([
+      ['systemctl', 'restart', 'mihomo.service']
+    ]);
+    expect(output.infoLines.join('\n')).toContain('mihomo.service 已重启');
   });
 });
