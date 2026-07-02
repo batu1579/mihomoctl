@@ -1,15 +1,17 @@
 import { posix as pathPosix } from 'node:path';
-import type { AppErrorCode, Result } from '../core/result.js';
-import type { ClockPort, FetchPort, FileSystemPort, OutputPort, ProcessPort, TtyPort } from '../core/dependencies.js';
+import { err, ok, type AppErrorCode, type Result } from '../core/result.js';
+import type { ClockPort, FetchPort, FileSystemPort, OutputPort, ProcessPort, PromptChoice, PromptPort, TtyPort } from '../core/dependencies.js';
 import { DEFAULT_ACTIVE_CONFIG_PATH, DEFAULT_PROFILES_DIR } from '../core/paths.js';
 import { listProfiles, resolveProfileName, type ProfileSummary } from '../core/profiles.js';
 import { validateMihomoConfig } from '../core/mihomo-validator.js';
 import { normalizeMihomoConfigYaml } from '../core/config-yaml.js';
 import { runServiceAction } from '../core/service.js';
+import { executeConfigMigration, planConfigMigration, type ConfigMigrationPlan } from '../core/migration.js';
 import {
   replaceActiveConfigSymlink,
   type ReplaceActiveConfigSymlinkOptions
 } from '../core/symlink.js';
+import { filterChoices, pickFromLargeList, selectFromShortList } from '../ui/pick.js';
 
 const APP_ERROR_CODES = new Set<AppErrorCode>([
   'CONFIG_NOT_SYMLINK',
@@ -27,6 +29,9 @@ type ConfigUseFileSystem = Pick<
   FileSystemPort,
   'lstat' | 'readFile' | 'symlink' | 'rename' | 'rm' | 'mkdir' | 'writeFile' | 'mkdtemp'
 >;
+type ConfigInteractiveFileSystem = ConfigUseFileSystem
+  & ConfigListFileSystem
+  & Pick<FileSystemPort, 'copyFile'>;
 type ActiveConfigSymlinkDependencies = {
   fs: Pick<FileSystemPort, 'lstat'>;
   output: OutputPort;
@@ -50,6 +55,7 @@ type ValidateConfig = (yamlText: string, targetProfilePath: string) => Promise<R
 type ReplaceSymlink = (options: ReplaceActiveConfigSymlinkOptions) => Promise<void>;
 type UseConfig = (fileName: string, options: ConfigCommandOptions) => Promise<void>;
 type ListConfig = (options: ConfigCommandOptions) => Promise<void>;
+type ConfigInteractiveAction = 'list' | 'use' | 'add' | 'delete' | 'rename';
 
 export interface ConfigCommandOptions {
   dir?: string;
@@ -100,9 +106,32 @@ export interface ConfigUseDependencies {
   showStatus?: () => Promise<void>;
 }
 
-export type ConfigCommandDependencies = ConfigListDependencies & ConfigUseDependencies & {
+export interface ConfigInteractiveDependencies {
+  fs: ConfigInteractiveFileSystem;
+  process: ProcessPort;
+  clock: ClockPort;
+  output: OutputPort;
   tty: TtyPort;
-};
+  prompt: PromptPort;
+  validateConfig?: ValidateConfig;
+  restartService?: RestartService;
+  replaceSymlink?: ReplaceSymlink;
+  showStatus?: () => Promise<void>;
+  listConfig?: ListConfig;
+  useConfig?: UseConfig;
+}
+
+export type ConfigCommandDependencies = ConfigInteractiveDependencies;
+
+const CONFIG_INTERACTIVE_TTY_REQUIRED_MESSAGE = '当前环境没有可用 TTY，无法使用交互式配置管理；请改用 mihomoctl config list/use/add/delete/rename。';
+
+const CONFIG_MENU_CHOICES: readonly PromptChoice<ConfigInteractiveAction>[] = [
+  { name: '列出 profile', value: 'list', description: '执行 mihomoctl config list' },
+  { name: '启用 profile', value: 'use', description: '选择并切换到已有 profile' },
+  { name: '添加 profile', value: 'add', description: '请改用 mihomoctl config add <subscriptionUrl> --name <fileName>' },
+  { name: '删除 profile', value: 'delete', description: '请改用 mihomoctl config delete <fileName> --yes' },
+  { name: '重命名 profile', value: 'rename', description: '请改用 mihomoctl config rename <oldName> <newName>' }
+];
 
 export class ConfigCommandError extends Error {
   readonly exitCode = 1;
@@ -235,31 +264,247 @@ export async function handleConfigRename(
 }
 
 export async function handleConfigCommand(deps: ConfigCommandDependencies): Promise<void> {
-  if (!deps.tty.stdin || !deps.tty.stdout) {
-    const message = [
-      'TTY_REQUIRED: 非 TTY 环境需要使用明确子命令。',
-      '可用的纯 CLI 替代命令：',
-      'mihomoctl config list [--dir <dir>]',
-      'mihomoctl config use <fileName> [--dir <dir>]',
-      'mihomoctl config add <subscriptionUrl> --name <fileName> [--dir <dir>] [--use]',
-      'mihomoctl config delete <fileName> --yes [--dir <dir>]',
-      'mihomoctl config rename <oldName> <newName> [--dir <dir>]'
-    ].join('\n');
+  const result = await handleConfigInteractive(deps);
 
-    fail(deps, 'TTY_REQUIRED', message);
+  if (!result.ok) {
+    deps.output.error(result.error.message);
+    throw new ConfigCommandError(result.error.code, result.error.message);
+  }
+}
+
+export async function handleConfigInteractive(
+  deps: ConfigInteractiveDependencies,
+  options?: ConfigCommandOptions,
+): Promise<Result<void>> {
+  if (!deps.tty.stdin || !deps.tty.stdout) {
+    return err('TTY_REQUIRED', CONFIG_INTERACTIVE_TTY_REQUIRED_MESSAGE);
   }
 
-  const message = [
-    '交互式配置管理尚未实现。',
-    '可用的纯 CLI 替代命令：',
-    'mihomoctl config list [--dir <dir>]',
-    'mihomoctl config use <fileName> [--dir <dir>]',
-    'mihomoctl config add <subscriptionUrl> --name <fileName> [--dir <dir>] [--use]',
-    'mihomoctl config delete <fileName> --yes [--dir <dir>]',
-    'mihomoctl config rename <oldName> <newName> [--dir <dir>]'
-  ].join('\n');
+  const profilesDir = resolveProfilesDir(options);
+  const activeConfigPath = resolveActiveConfigPath(options);
+  const activeConfigStatResult = await readActiveConfigStat(deps, activeConfigPath);
 
-  fail(deps, 'COMMAND_FAILED', message);
+  if (!activeConfigStatResult.ok) {
+    return activeConfigStatResult;
+  }
+
+  if (activeConfigStatResult.value.isFile()) {
+    return runConfigMigration(deps, profilesDir, activeConfigPath);
+  }
+
+  if (activeConfigStatResult.value.isSymbolicLink()) {
+    return runInteractiveConfigMenu(deps, toCommandOptions(profilesDir, activeConfigPath));
+  }
+
+  return err('COMMAND_FAILED', `${activeConfigPath} 不是普通文件或 symlink`);
+}
+
+async function readActiveConfigStat(
+  deps: Pick<ConfigInteractiveDependencies, 'fs'>,
+  activeConfigPath: string
+): Promise<Result<Awaited<ReturnType<ConfigInteractiveDependencies['fs']['lstat']>>>> {
+  try {
+    return ok(await deps.fs.lstat(activeConfigPath));
+  } catch (error: unknown) {
+    return err('COMMAND_FAILED', `读取 active config 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function runConfigMigration(
+  deps: ConfigInteractiveDependencies,
+  profilesDir: string,
+  activeConfigPath: string
+): Promise<Result<void>> {
+  const planResult = await planConfigMigration({
+    activeConfigPath,
+    profilesDir,
+    tty: deps.tty,
+    clock: deps.clock
+  });
+
+  if (!planResult.ok) {
+    return planResult;
+  }
+
+  deps.output.info(formatConfigMigrationPlan(planResult.value));
+
+  let confirmed: boolean;
+  try {
+    confirmed = await deps.prompt.confirm('检测到 active config 是普通文件，确认执行迁移并重启 mihomo.service？', false);
+  } catch (error: unknown) {
+    return err('COMMAND_FAILED', `确认配置迁移失败：${messageFromUnknown(error)}`);
+  }
+
+  if (!confirmed) {
+    return err('COMMAND_FAILED', '已取消配置迁移，未修改任何文件。');
+  }
+
+  return executeConfigMigration(planResult.value, deps);
+}
+
+async function runInteractiveConfigMenu(
+  deps: ConfigInteractiveDependencies,
+  options: ConfigCommandOptions
+): Promise<Result<void>> {
+  const selectedResult = await selectFromShortList({
+    tty: deps.tty,
+    message: '选择 config 操作',
+    choices: CONFIG_MENU_CHOICES,
+    alternativeCommandText: 'mihomoctl config list/use/add/delete/rename',
+    selectPrompt: async (config) => deps.prompt.select(config.message, CONFIG_MENU_CHOICES)
+  });
+
+  if (!selectedResult.ok) {
+    return selectedResult;
+  }
+
+  switch (selectedResult.value) {
+    case 'list':
+      return runInteractiveList(deps, options);
+    case 'use':
+      return runInteractiveUse(deps, options);
+    case 'add':
+      deps.output.info('添加 profile 需要订阅地址和文件名，请改用 mihomoctl config add <subscriptionUrl> --name <fileName>。');
+      return ok(undefined);
+    case 'delete':
+      deps.output.info('删除 profile 需要明确文件名和确认参数，请改用 mihomoctl config delete <fileName> --yes。');
+      return ok(undefined);
+    case 'rename':
+      deps.output.info('重命名 profile 需要原文件名和新文件名，请改用 mihomoctl config rename <oldName> <newName>。');
+      return ok(undefined);
+  }
+}
+
+async function runInteractiveList(
+  deps: ConfigInteractiveDependencies,
+  options: ConfigCommandOptions
+): Promise<Result<void>> {
+  const listConfig = deps.listConfig ?? defaultInteractiveListConfig(deps);
+
+  try {
+    await listConfig(options);
+    return ok(undefined);
+  } catch (error: unknown) {
+    return commandErrorResult(error, '显示 config 列表失败');
+  }
+}
+
+async function runInteractiveUse(
+  deps: ConfigInteractiveDependencies,
+  options: ConfigCommandOptions
+): Promise<Result<void>> {
+  const profilesResult = await readSelectableProfiles(deps, options);
+
+  if (!profilesResult.ok) {
+    return profilesResult;
+  }
+
+  if (profilesResult.value.length === 0) {
+    return err('NOT_FOUND', '未找到可用 profile，请先使用 mihomoctl config add <subscriptionUrl> --name <fileName>。');
+  }
+
+  const selectedResult = await pickFromLargeList({
+    tty: deps.tty,
+    message: '选择要启用的 profile',
+    choices: profilesResult.value,
+    alternativeCommandText: 'mihomoctl config use <fileName>',
+    pageSize: 12,
+    searchPrompt: async (config) => deps.prompt.search(
+      config.message,
+      (term) => filterChoices(profilesResult.value, term)
+    )
+  });
+
+  if (!selectedResult.ok) {
+    return selectedResult;
+  }
+
+  const useConfig = deps.useConfig ?? defaultInteractiveUseConfig(deps);
+
+  try {
+    await useConfig(selectedResult.value, options);
+    return ok(undefined);
+  } catch (error: unknown) {
+    return commandErrorResult(error, '切换 profile 失败');
+  }
+}
+
+async function readSelectableProfiles(
+  deps: ConfigInteractiveDependencies,
+  options: ConfigCommandOptions
+): Promise<Result<readonly PromptChoice<string>[]>> {
+  try {
+    const result = await listProfiles({
+      fs: deps.fs,
+      profilesDir: options.dir ?? DEFAULT_PROFILES_DIR,
+      activeConfigPath: options.activeConfigPath ?? DEFAULT_ACTIVE_CONFIG_PATH
+    });
+
+    return ok(result.profiles.map((profile) => ({
+      name: profile.active ? `${profile.name}（当前）` : profile.name,
+      value: profile.name
+    })));
+  } catch (error: unknown) {
+    return err('COMMAND_FAILED', `读取 profile 列表失败：${messageFromUnknown(error)}`);
+  }
+}
+
+function defaultInteractiveListConfig(deps: ConfigInteractiveDependencies): ListConfig {
+  return async (options: ConfigCommandOptions) => {
+    await handleConfigList(deps, options);
+  };
+}
+
+function defaultInteractiveUseConfig(deps: ConfigInteractiveDependencies): UseConfig {
+  return async (fileName: string, options: ConfigCommandOptions) => {
+    await handleConfigUse(deps, fileName, options);
+  };
+}
+
+function commandErrorResult(error: unknown, prefix: string): Result<void> {
+  if (error instanceof ConfigCommandError) {
+    return err(error.code, error.message);
+  }
+
+  return err('COMMAND_FAILED', `${prefix}：${messageFromUnknown(error)}`);
+}
+
+function formatConfigMigrationPlan(plan: ConfigMigrationPlan): string {
+  return [
+    '迁移计划',
+    `active config: ${plan.activeConfigPath}`,
+    `备份到: ${plan.backupPath}`,
+    `导入到 profile: ${plan.importedProfilePath}`,
+    '执行顺序:',
+    ...plan.steps.map((step, index) => `${index + 1}. ${formatMigrationStep(step)}`)
+  ].join('\n');
+}
+
+function formatMigrationStep(step: ConfigMigrationPlan['steps'][number]): string {
+  switch (step.kind) {
+    case 'backup-active-config':
+      return `备份 ${step.source} -> ${step.destination}`;
+    case 'import-active-config':
+      return `导入 ${step.source} -> ${step.destination}`;
+    case 'validate-imported-profile':
+      return `校验 ${step.path}`;
+    case 'replace-active-symlink':
+      return `替换 ${step.activeConfigPath} symlink -> ${step.targetProfilePath}`;
+    case 'restart-mihomo-service':
+      return `重启 ${step.service}.service`;
+    case 'show-status':
+      return '显示 status';
+  }
+}
+
+function toCommandOptions(
+  profilesDir: string,
+  activeConfigPath: string
+): ConfigCommandOptions {
+  return {
+    dir: profilesDir,
+    activeConfigPath
+  };
 }
 
 function resolveProfilesDir(options: ConfigCommandOptions | undefined): string {

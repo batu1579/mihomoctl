@@ -2,7 +2,7 @@ import { execFile, type ExecFileOptions } from 'node:child_process';
 import * as nodeFs from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { Command } from 'commander';
-import { search, select } from '@inquirer/prompts';
+import { confirm, search, select } from '@inquirer/prompts';
 
 import {
   handleStatusCommand,
@@ -442,9 +442,10 @@ function createNodePromptPort(): PromptPort {
       pageSize: 12,
       source: async (term: string | undefined) => source(term ?? '')
     }),
-    confirm: async () => {
-      throw new Error('confirm prompt 尚未实现');
-    }
+    confirm: async (message, defaultValue) => confirm({
+      message,
+      default: defaultValue ?? false
+    })
   };
 }
 

@@ -209,7 +209,7 @@ describe('CLI 帮助输出', () => {
     expect(deleteHelp).toContain('--yes');
   });
 
-  test('config 无子命令且无 TTY 时提示全部纯 CLI 子命令', async () => {
+  test('config 无子命令且无 TTY 时提示交互式配置管理不可用', async () => {
     const output = createOutput();
     const program = createProgram({
       output,
@@ -220,12 +220,9 @@ describe('CLI 帮助输出', () => {
     await expect(program.parseAsync(['node', 'mihomoctl', 'config'], { from: 'node' }))
       .rejects.toMatchObject({ exitCode: 1 });
 
-    const text = output.errorLines.join('\n');
-    expect(text).toContain('mihomoctl config list');
-    expect(text).toContain('mihomoctl config use');
-    expect(text).toContain('mihomoctl config add');
-    expect(text).toContain('mihomoctl config delete');
-    expect(text).toContain('mihomoctl config rename');
+    expect(output.errorLines).toEqual([
+      '当前环境没有可用 TTY，无法使用交互式配置管理；请改用 mihomoctl config list/use/add/delete/rename。'
+    ]);
   });
 
   test('config add delete rename 可通过 CLI 解析', async () => {
