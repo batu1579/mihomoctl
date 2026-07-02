@@ -130,6 +130,9 @@ export async function handleConfigAdd(
 ): Promise<void> {
   const profilesDir = resolveProfilesDir(options);
   const targetProfilePath = resolveTargetProfilePath(deps, profilesDir, options.name);
+
+  await assertProfileDoesNotExist(deps, options.name, targetProfilePath);
+
   const downloadedYaml = await downloadSubscriptionYaml(deps, subscriptionUrl);
   const normalizedYaml = normalizeDownloadedYaml(deps, downloadedYaml);
 
@@ -262,6 +265,30 @@ async function readTargetYaml(
     return await deps.fs.readFile(targetProfilePath);
   } catch (error: unknown) {
     fail(deps, 'COMMAND_FAILED', `读取 profile ${fileName} 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function assertProfileDoesNotExist(
+  deps: ConfigAddDependencies,
+  fileName: string,
+  targetProfilePath: string,
+): Promise<void> {
+  try {
+    const targetStat = await deps.fs.lstat(targetProfilePath);
+
+    if (targetStat.isFile() || targetStat.isDirectory() || targetStat.isSymbolicLink()) {
+      fail(deps, 'COMMAND_FAILED', `profile 已存在：${fileName}`);
+    }
+  } catch (error: unknown) {
+    if (error instanceof ConfigCommandError) {
+      throw error;
+    }
+
+    if (isFileNotFoundError(error)) {
+      return;
+    }
+
+    fail(deps, 'COMMAND_FAILED', `检查 profile ${fileName} 是否存在失败：${messageFromUnknown(error)}`);
   }
 }
 
@@ -474,6 +501,16 @@ function isAppErrorCode(value: unknown): value is AppErrorCode {
 
 function isConfigNotSymlinkError(error: unknown, activeConfigPath: string): boolean {
   return messageFromUnknown(error) === `${activeConfigPath} 必须是 symlink`;
+}
+
+function isFileNotFoundError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return false;
+  }
+
+  const candidate = error as { readonly code?: unknown };
+
+  return candidate.code === 'ENOENT';
 }
 
 function fail(
