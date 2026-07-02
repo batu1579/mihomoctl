@@ -19,6 +19,7 @@ interface RenameFsOptions {
   readonly activeTarget: string;
   readonly operations?: string[];
   readonly directories?: ReadonlySet<string>;
+  readonly otherExistingPaths?: ReadonlySet<string>;
   readonly activeConfigIsSymlink?: boolean;
   readonly realPaths?: ReadonlyMap<string, string>;
 }
@@ -84,6 +85,10 @@ function createRenameFs(options: RenameFsOptions): ConfigRenameDependencies['fs'
 
       if (options.directories?.has(path) === true) {
         return stat({ directory: true });
+      }
+
+      if (options.otherExistingPaths?.has(path) === true) {
+        return stat({});
       }
 
       throw notFoundError(path);
@@ -187,6 +192,32 @@ describe('config rename command', () => {
     await expect(handleConfigRename({
       fs: createRenameFs({
         existingFiles: new Set([oldPath, newPath]),
+        activeTarget: oldPath,
+        operations
+      }),
+      clock: fixedClock(),
+      output,
+      replaceSymlink: injectedReplaceSymlink(operations),
+      listConfig: injectedListConfig(operations)
+    }, 'korea.yaml', 'seoul.yaml', { dir: profilesDir, activeConfigPath })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([]);
+    expect(output.errorLines.join('\n')).toContain('profile 已存在：seoul.yaml');
+  });
+
+  test('新目标存在但不是常规文件目录或 symlink 时不调用 rename', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const oldPath = `${profilesDir}/korea.yaml`;
+    const newPath = `${profilesDir}/seoul.yaml`;
+
+    await expect(handleConfigRename({
+      fs: createRenameFs({
+        existingFiles: new Set([oldPath]),
+        otherExistingPaths: new Set([newPath]),
         activeTarget: oldPath,
         operations
       }),

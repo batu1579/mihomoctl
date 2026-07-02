@@ -21,6 +21,7 @@ interface CapturedOutput extends OutputPort {
 interface AddFsOptions {
   readonly operations?: string[];
   readonly existingFiles?: ReadonlySet<string>;
+  readonly otherExistingPaths?: ReadonlySet<string>;
   readonly writtenFiles?: Map<string, string>;
   readonly writeError?: Error;
   readonly activeConfigIsSymlink?: boolean;
@@ -102,6 +103,10 @@ function createAddFs(options: AddFsOptions = {}): FileSystemPort {
 
       if (existingFiles.has(path) || writtenFiles.has(path)) {
         return stat({ file: true });
+      }
+
+      if (options.otherExistingPaths?.has(path) === true) {
+        return stat({});
       }
 
       throw notFoundError(path);
@@ -229,6 +234,36 @@ describe('config add command', () => {
       fs: createAddFs({
         operations,
         existingFiles: new Set([targetPath])
+      }),
+      process: createProcess(),
+      clock: fixedClock(),
+      fetch: createFetch({ operations }),
+      output,
+      validateConfig: async () => {
+        operations.push('validate');
+        return ok(undefined);
+      },
+      useConfig: async () => {
+        operations.push('use');
+      }
+    }, subscriptionUrl, { name: 'korea.yaml', dir: profilesDir, use: true })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([]);
+    expect(output.errorLines.join('\n')).toContain('profile 已存在：korea.yaml');
+  });
+
+  test('目标存在但不是常规文件目录或 symlink 时不下载不写入', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const targetPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigAdd({
+      fs: createAddFs({
+        operations,
+        otherExistingPaths: new Set([targetPath])
       }),
       process: createProcess(),
       clock: fixedClock(),

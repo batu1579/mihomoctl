@@ -357,11 +357,8 @@ async function assertProfileDoesNotExist(
   targetProfilePath: string,
 ): Promise<void> {
   try {
-    const targetStat = await deps.fs.lstat(targetProfilePath);
-
-    if (targetStat.isFile() || targetStat.isDirectory() || targetStat.isSymbolicLink()) {
-      fail(deps, 'COMMAND_FAILED', `profile 已存在：${fileName}`);
-    }
+    await deps.fs.lstat(targetProfilePath);
+    fail(deps, 'COMMAND_FAILED', `profile 已存在：${fileName}`);
   } catch (error: unknown) {
     if (error instanceof ConfigCommandError) {
       throw error;
