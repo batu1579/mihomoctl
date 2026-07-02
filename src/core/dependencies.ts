@@ -8,6 +8,7 @@ export interface FileSystemPort {
   readFile(path: string): Promise<string>;
   writeFile(path: string, data: string): Promise<void>;
   copyFile(source: string, destination: string): Promise<void>;
+  link(existingPath: string, newPath: string): Promise<void>;
   rename(source: string, destination: string): Promise<void>;
   rm(path: string, options?: FileRemoveOptions): Promise<void>;
   mkdir(path: string, options?: DirectoryCreateOptions): Promise<void>;

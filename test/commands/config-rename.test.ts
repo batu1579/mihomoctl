@@ -21,6 +21,9 @@ interface RenameFsOptions {
   readonly directories?: ReadonlySet<string>;
   readonly otherExistingPaths?: ReadonlySet<string>;
   readonly activeConfigIsSymlink?: boolean;
+  readonly linkError?: Error;
+  readonly readdirError?: Error;
+  readonly rmErrorPaths?: ReadonlySet<string>;
   readonly realPaths?: ReadonlyMap<string, string>;
 }
 
@@ -71,9 +74,21 @@ function notFoundError(path: string): Error & { code: string } {
   return error;
 }
 
+function fileExistsError(path: string): Error & { code: string } {
+  const error = new Error(`EEXIST: file already exists, link '${path}'`) as Error & { code: string };
+  error.code = 'EEXIST';
+  return error;
+}
+
 function createRenameFs(options: RenameFsOptions): ConfigRenameDependencies['fs'] {
   return {
-    readdir: async () => [],
+    readdir: async () => {
+      if (options.readdirError !== undefined) {
+        throw options.readdirError;
+      }
+
+      return [];
+    },
     lstat: async (path: string) => {
       if (path === activeConfigPath) {
         return stat({ symlink: options.activeConfigIsSymlink ?? true });
@@ -93,6 +108,13 @@ function createRenameFs(options: RenameFsOptions): ConfigRenameDependencies['fs'
 
       throw notFoundError(path);
     },
+    link: async (existingPath: string, newPath: string) => {
+      options.operations?.push(`link ${existingPath} ${newPath}`);
+
+      if (options.linkError !== undefined) {
+        throw options.linkError;
+      }
+    },
     realpath: async (path: string) => {
       if (path === activeConfigPath) {
         return options.activeTarget;
@@ -108,6 +130,10 @@ function createRenameFs(options: RenameFsOptions): ConfigRenameDependencies['fs'
     },
     rm: async (path: string) => {
       options.operations?.push(`rm ${path}`);
+
+      if (options.rmErrorPaths?.has(path) === true) {
+        throw new Error(`rm failed: ${path}`);
+      }
     }
   };
 }
@@ -121,6 +147,13 @@ function fixedClock(): ClockPort {
 function injectedReplaceSymlink(operations: string[]) {
   return async (options: ReplaceActiveConfigSymlinkOptions): Promise<void> => {
     operations.push(`replace ${options.activeConfigPath} ${options.targetProfilePath}`);
+  };
+}
+
+function failingReplaceSymlink(operations: string[]) {
+  return async (options: ReplaceActiveConfigSymlinkOptions): Promise<void> => {
+    operations.push(`replace ${options.activeConfigPath} ${options.targetProfilePath}`);
+    throw new Error('replace failed');
   };
 }
 
@@ -150,8 +183,9 @@ describe('config rename command', () => {
     }, 'korea.yaml', 'seoul.yaml', { dir: profilesDir, activeConfigPath });
 
     expect(operations).toEqual([
-      'rename /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml',
+      'link /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml',
       'replace /etc/mihomo/config.yaml /etc/mihomo/profiles/seoul.yaml',
+      'rm /etc/mihomo/profiles/korea.yaml',
       'list /etc/mihomo/profiles /etc/mihomo/config.yaml'
     ]);
     expect(output.infoLines).toEqual(['已重命名 profile：korea.yaml -> seoul.yaml']);
@@ -177,10 +211,67 @@ describe('config rename command', () => {
     }, 'korea.yaml', 'seoul.yaml', { dir: profilesDir, activeConfigPath });
 
     expect(operations).toEqual([
-      'rename /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml',
+      'link /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml',
+      'rm /etc/mihomo/profiles/korea.yaml',
       'list /etc/mihomo/profiles /etc/mihomo/config.yaml'
     ]);
     expect(output.errorLines).toEqual([]);
+  });
+
+  test('创建新目标遇到已存在竞态时不删除旧目标不更新 symlink 不显示列表', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const oldPath = `${profilesDir}/korea.yaml`;
+    const newPath = `${profilesDir}/seoul.yaml`;
+
+    await expect(handleConfigRename({
+      fs: createRenameFs({
+        existingFiles: new Set([oldPath]),
+        activeTarget: oldPath,
+        operations,
+        linkError: fileExistsError(newPath)
+      }),
+      clock: fixedClock(),
+      output,
+      replaceSymlink: injectedReplaceSymlink(operations),
+      listConfig: injectedListConfig(operations)
+    }, 'korea.yaml', 'seoul.yaml', { dir: profilesDir, activeConfigPath })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([
+      'link /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml'
+    ]);
+    expect(output.errorLines.join('\n')).toContain('profile 已存在：seoul.yaml');
+  });
+
+  test('当前 profile 更新 symlink 失败时清理新目标且不删除旧目标不显示列表', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const oldPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigRename({
+      fs: createRenameFs({
+        existingFiles: new Set([oldPath]),
+        activeTarget: oldPath,
+        operations
+      }),
+      clock: fixedClock(),
+      output,
+      replaceSymlink: failingReplaceSymlink(operations),
+      listConfig: injectedListConfig(operations)
+    }, 'korea.yaml', 'seoul.yaml', { dir: profilesDir, activeConfigPath })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([
+      'link /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml',
+      'replace /etc/mihomo/config.yaml /etc/mihomo/profiles/seoul.yaml',
+      'rm /etc/mihomo/profiles/seoul.yaml'
+    ]);
+    expect(output.errorLines.join('\n')).toContain('更新 active config symlink 失败：replace failed');
   });
 
   test('新目标已存在时不调用 rename', async () => {
@@ -260,6 +351,64 @@ describe('config rename command', () => {
       expect(operations).toEqual([]);
       expect(output.errorLines.join('\n')).toContain('无效 profile 文件名');
     }
+  });
+
+  test('listConfig 失败时输出错误', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const oldPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigRename({
+      fs: createRenameFs({
+        existingFiles: new Set([oldPath]),
+        activeTarget: `${profilesDir}/us.yml`,
+        operations
+      }),
+      clock: fixedClock(),
+      output,
+      replaceSymlink: injectedReplaceSymlink(operations),
+      listConfig: async (options: ConfigCommandOptions) => {
+        operations.push(`list ${options.dir ?? ''} ${options.activeConfigPath ?? ''}`);
+        throw new Error('list failed');
+      }
+    }, 'korea.yaml', 'seoul.yaml', { dir: profilesDir, activeConfigPath })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([
+      'link /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml',
+      'rm /etc/mihomo/profiles/korea.yaml',
+      'list /etc/mihomo/profiles /etc/mihomo/config.yaml'
+    ]);
+    expect(output.errorLines.join('\n')).toContain('显示 config 列表失败：list failed');
+  });
+
+  test('默认列表输出失败时抛出命令错误', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const oldPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigRename({
+      fs: createRenameFs({
+        existingFiles: new Set([oldPath]),
+        activeTarget: `${profilesDir}/us.yml`,
+        operations,
+        readdirError: new Error('list failed')
+      }),
+      clock: fixedClock(),
+      output,
+      replaceSymlink: injectedReplaceSymlink(operations)
+    }, 'korea.yaml', 'seoul.yaml', { dir: profilesDir, activeConfigPath })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([
+      'link /etc/mihomo/profiles/korea.yaml /etc/mihomo/profiles/seoul.yaml',
+      'rm /etc/mihomo/profiles/korea.yaml'
+    ]);
+    expect(output.errorLines.join('\n')).toContain('读取 mihomo 配置列表失败：list failed');
   });
 
   test('旧目标缺失或不是普通文件时不调用 rename', async () => {

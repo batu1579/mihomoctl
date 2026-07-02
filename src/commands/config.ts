@@ -22,7 +22,7 @@ const APP_ERROR_CODES = new Set<AppErrorCode>([
 
 type ConfigListFileSystem = Pick<FileSystemPort, 'readdir' | 'realpath' | 'lstat'>;
 type ConfigDeleteFileSystem = Pick<FileSystemPort, 'lstat' | 'realpath' | 'rm'>;
-type ConfigRenameFileSystem = Pick<FileSystemPort, 'lstat' | 'realpath' | 'rename' | 'symlink' | 'rm' | 'readdir'>;
+type ConfigRenameFileSystem = Pick<FileSystemPort, 'lstat' | 'realpath' | 'link' | 'rename' | 'symlink' | 'rm' | 'readdir'>;
 type ConfigUseFileSystem = Pick<
   FileSystemPort,
   'lstat' | 'readFile' | 'symlink' | 'rename' | 'rm' | 'mkdir' | 'writeFile' | 'mkdtemp'
@@ -218,12 +218,18 @@ export async function handleConfigRename(
   const activeProfilePath = await readRealPath(deps, activeConfigPath, '读取 active config 目标失败');
   const oldProfileIsActive = activeProfilePath === oldProfileRealPath;
 
-  await renameProfileFile(deps, oldName, newName, oldProfilePath, newProfilePath);
+  await linkProfileFileNoClobber(deps, oldName, newName, oldProfilePath, newProfilePath);
 
   if (oldProfileIsActive) {
-    await replaceActiveSymlink(deps, activeConfigPath, newProfilePath);
+    try {
+      await replaceActiveSymlink(deps, activeConfigPath, newProfilePath);
+    } catch (error: unknown) {
+      await cleanupNewProfileAfterRenameFailure(deps, newName, newProfilePath);
+      throw error;
+    }
   }
 
+  await removeOldProfileAfterRename(deps, oldName, oldProfilePath);
   deps.output.info(`已重命名 profile：${oldName} -> ${newName}`);
   await listConfigAfterRename(deps, options);
 }
@@ -234,7 +240,10 @@ export async function handleConfigCommand(deps: ConfigCommandDependencies): Prom
       'TTY_REQUIRED: 非 TTY 环境需要使用明确子命令。',
       '可用的纯 CLI 替代命令：',
       'mihomoctl config list [--dir <dir>]',
-      'mihomoctl config use <fileName> [--dir <dir>]'
+      'mihomoctl config use <fileName> [--dir <dir>]',
+      'mihomoctl config add <subscriptionUrl> --name <fileName> [--dir <dir>] [--use]',
+      'mihomoctl config delete <fileName> --yes [--dir <dir>]',
+      'mihomoctl config rename <oldName> <newName> [--dir <dir>]'
     ].join('\n');
 
     fail(deps, 'TTY_REQUIRED', message);
@@ -244,7 +253,10 @@ export async function handleConfigCommand(deps: ConfigCommandDependencies): Prom
     '交互式配置管理尚未实现。',
     '可用的纯 CLI 替代命令：',
     'mihomoctl config list [--dir <dir>]',
-    'mihomoctl config use <fileName> [--dir <dir>]'
+    'mihomoctl config use <fileName> [--dir <dir>]',
+    'mihomoctl config add <subscriptionUrl> --name <fileName> [--dir <dir>] [--use]',
+    'mihomoctl config delete <fileName> --yes [--dir <dir>]',
+    'mihomoctl config rename <oldName> <newName> [--dir <dir>]'
   ].join('\n');
 
   fail(deps, 'COMMAND_FAILED', message);
@@ -561,7 +573,7 @@ async function assertProfileRealPathInsideProfilesDir(
   return profileRealPath;
 }
 
-async function renameProfileFile(
+async function linkProfileFileNoClobber(
   deps: ConfigRenameDependencies,
   oldName: string,
   newName: string,
@@ -569,9 +581,37 @@ async function renameProfileFile(
   newProfilePath: string,
 ): Promise<void> {
   try {
-    await deps.fs.rename(oldProfilePath, newProfilePath);
+    await deps.fs.link(oldProfilePath, newProfilePath);
   } catch (error: unknown) {
+    if (isFileExistsError(error)) {
+      fail(deps, 'COMMAND_FAILED', `profile 已存在：${newName}`);
+    }
+
     fail(deps, 'COMMAND_FAILED', `重命名 profile ${oldName} 到 ${newName} 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function cleanupNewProfileAfterRenameFailure(
+  deps: ConfigRenameDependencies,
+  newName: string,
+  newProfilePath: string,
+): Promise<void> {
+  try {
+    await deps.fs.rm(newProfilePath, { force: true });
+  } catch (error: unknown) {
+    deps.output.warn(`清理 profile ${newName} 失败：${messageFromUnknown(error)}`);
+  }
+}
+
+async function removeOldProfileAfterRename(
+  deps: ConfigRenameDependencies,
+  oldName: string,
+  oldProfilePath: string,
+): Promise<void> {
+  try {
+    await deps.fs.rm(oldProfilePath);
+  } catch (error: unknown) {
+    fail(deps, 'COMMAND_FAILED', `删除旧 profile ${oldName} 失败：${messageFromUnknown(error)}`);
   }
 }
 
@@ -700,6 +740,16 @@ function isFileNotFoundError(error: unknown): boolean {
   const candidate = error as { readonly code?: unknown };
 
   return candidate.code === 'ENOENT';
+}
+
+function isFileExistsError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return false;
+  }
+
+  const candidate = error as { readonly code?: unknown };
+
+  return candidate.code === 'EEXIST';
 }
 
 function fail(

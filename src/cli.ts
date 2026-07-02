@@ -21,22 +21,53 @@ import {
   type ServiceCommandDependencies
 } from './commands/service.js';
 import {
+  handleConfigAdd,
   handleConfigCommand,
+  handleConfigDelete,
   handleConfigList,
+  handleConfigRename,
   handleConfigUse,
+  type ConfigAddDependencies,
+  type ConfigAddOptions,
   type ConfigCommandDependencies,
-  type ConfigCommandOptions
+  type ConfigCommandOptions,
+  type ConfigDeleteDependencies,
+  type ConfigDeleteOptions,
+  type ConfigRenameDependencies
 } from './commands/config.js';
 import type { AppDependencies, FileSystemPort, OutputPort, ProcessPort, PromptPort } from './core/dependencies.js';
 import { formatError } from './ui/format.js';
 
-type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & NodeCommandDependencies & ConfigCommandDependencies;
+type CliDependencies = ServiceCommandDependencies
+  & StatusCommandDependencies
+  & NodeCommandDependencies
+  & ConfigCommandDependencies
+  & ConfigAddDependencies
+  & ConfigDeleteDependencies
+  & ConfigRenameDependencies;
 type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<
   CliDependencies,
-  'fs' | 'fetch' | 'clock' | 'showStatus' | 'validateConfig' | 'restartService' | 'replaceSymlink'
+  | 'fs'
+  | 'fetch'
+  | 'clock'
+  | 'showStatus'
+  | 'validateConfig'
+  | 'restartService'
+  | 'replaceSymlink'
+  | 'useConfig'
+  | 'listConfig'
 >>;
 interface ConfigDirOption {
   dir?: string;
+}
+
+interface ConfigAddCliOption extends ConfigDirOption {
+  name: string;
+  use?: boolean;
+}
+
+interface ConfigDeleteCliOption extends ConfigDirOption {
+  yes?: boolean;
 }
 
 const execFileAsync = promisify(execFile);
@@ -179,6 +210,37 @@ function registerConfigCommand(program: Command, deps: CliDependencies): void {
     .action(async (fileName: string, options: ConfigDirOption) => {
       await handleConfigUse(deps, fileName, toConfigCommandOptions(options));
     });
+
+  config
+    .command('add')
+    .description('下载并保存 mihomo profile 配置')
+    .argument('<subscriptionUrl>', '订阅地址')
+    .requiredOption('--name <fileName>', 'profile 文件名')
+    .option('--dir <dir>', '覆盖 profiles 目录')
+    .option('--use', '保存后立即启用')
+    .action(async (subscriptionUrl: string, options: ConfigAddCliOption) => {
+      await handleConfigAdd(deps, subscriptionUrl, toConfigAddOptions(options));
+    });
+
+  config
+    .command('delete')
+    .description('删除 mihomo profile 配置')
+    .argument('<fileName>', 'profile 文件名')
+    .requiredOption('--yes', '确认删除')
+    .option('--dir <dir>', '覆盖 profiles 目录')
+    .action(async (fileName: string, options: ConfigDeleteCliOption) => {
+      await handleConfigDelete(deps, fileName, toConfigDeleteOptions(options));
+    });
+
+  config
+    .command('rename')
+    .description('重命名 mihomo profile 配置')
+    .argument('<oldName>', '原 profile 文件名')
+    .argument('<newName>', '新 profile 文件名')
+    .option('--dir <dir>', '覆盖 profiles 目录')
+    .action(async (oldName: string, newName: string, options: ConfigDirOption) => {
+      await handleConfigRename(deps, oldName, newName, toConfigCommandOptions(options));
+    });
 }
 
 function registerStatusCommand(program: Command, deps: CliDependencies): void {
@@ -195,6 +257,29 @@ function toConfigCommandOptions(options: ConfigDirOption): ConfigCommandOptions 
 
   if (options.dir !== undefined) {
     result.dir = options.dir;
+  }
+
+  return result;
+}
+
+function toConfigAddOptions(options: ConfigAddCliOption): ConfigAddOptions {
+  const result: ConfigAddOptions = {
+    ...toConfigCommandOptions(options),
+    name: options.name
+  };
+
+  if (options.use !== undefined) {
+    result.use = options.use;
+  }
+
+  return result;
+}
+
+function toConfigDeleteOptions(options: ConfigDeleteCliOption): ConfigDeleteOptions {
+  const result: ConfigDeleteOptions = toConfigCommandOptions(options);
+
+  if (options.yes !== undefined) {
+    result.yes = options.yes;
   }
 
   return result;
@@ -238,6 +323,9 @@ function createNodeFileSystemPort(): FileSystemPort {
     },
     copyFile: async (source, destination) => {
       await nodeFs.copyFile(source, destination);
+    },
+    link: async (existingPath, newPath) => {
+      await nodeFs.link(existingPath, newPath);
     },
     rename: async (source, destination) => {
       await nodeFs.rename(source, destination);

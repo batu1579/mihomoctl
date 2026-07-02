@@ -14,6 +14,8 @@ interface DeleteFsOptions {
   readonly activeTarget: string;
   readonly operations?: string[];
   readonly activeConfigIsSymlink?: boolean;
+  readonly realpathErrors?: ReadonlyMap<string, Error>;
+  readonly rmError?: Error;
   readonly realPaths?: ReadonlyMap<string, string>;
 }
 
@@ -74,6 +76,11 @@ function createDeleteFs(options: DeleteFsOptions): ConfigDeleteDependencies['fs'
       throw notFoundError(path);
     },
     realpath: async (path: string) => {
+      const error = options.realpathErrors?.get(path);
+      if (error !== undefined) {
+        throw error;
+      }
+
       if (path === activeConfigPath) {
         return options.activeTarget;
       }
@@ -82,6 +89,10 @@ function createDeleteFs(options: DeleteFsOptions): ConfigDeleteDependencies['fs'
     },
     rm: async (path: string) => {
       options.operations?.push(`rm ${path}`);
+
+      if (options.rmError !== undefined) {
+        throw options.rmError;
+      }
     }
   };
 }
@@ -129,6 +140,70 @@ describe('config delete command', () => {
     expect(output.errorLines.join('\n')).toContain('--yes');
   });
 
+  test('active config 不是 symlink 时不调用 rm', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const targetPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigDelete({
+      fs: createDeleteFs({
+        existingFiles: new Set([targetPath]),
+        activeTarget: `${profilesDir}/us.yml`,
+        activeConfigIsSymlink: false,
+        operations
+      }),
+      output
+    }, 'korea.yaml', { dir: profilesDir, yes: true })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'CONFIG_NOT_SYMLINK'
+    });
+
+    expect(operations).toEqual([]);
+    expect(output.errorLines.join('\n')).toContain('/etc/mihomo/config.yaml 必须是 symlink');
+  });
+
+  test('读取 active config 真实路径失败时不调用 rm', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const targetPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigDelete({
+      fs: createDeleteFs({
+        existingFiles: new Set([targetPath]),
+        activeTarget: `${profilesDir}/us.yml`,
+        realpathErrors: new Map([[activeConfigPath, new Error('broken symlink')]]),
+        operations
+      }),
+      output
+    }, 'korea.yaml', { dir: profilesDir, yes: true })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([]);
+    expect(output.errorLines.join('\n')).toContain('读取 active config 目标失败：broken symlink');
+  });
+
+  test('目标缺失时不调用 rm', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+
+    await expect(handleConfigDelete({
+      fs: createDeleteFs({
+        existingFiles: new Set(),
+        activeTarget: `${profilesDir}/us.yml`,
+        operations
+      }),
+      output
+    }, 'missing.yaml', { dir: profilesDir, yes: true })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'NOT_FOUND'
+    });
+
+    expect(operations).toEqual([]);
+    expect(output.errorLines.join('\n')).toContain('profile 不存在或不是普通文件：missing.yaml');
+  });
+
   test('删除非当前 profile 时调用 rm 并输出结果', async () => {
     const output = createOutput();
     const operations: string[] = [];
@@ -148,6 +223,30 @@ describe('config delete command', () => {
     ]);
     expect(output.infoLines).toEqual(['已删除 profile：korea.yaml']);
     expect(output.errorLines).toEqual([]);
+  });
+
+  test('rm 失败时输出错误', async () => {
+    const output = createOutput();
+    const operations: string[] = [];
+    const targetPath = `${profilesDir}/korea.yaml`;
+
+    await expect(handleConfigDelete({
+      fs: createDeleteFs({
+        existingFiles: new Set([targetPath]),
+        activeTarget: `${profilesDir}/us.yml`,
+        operations,
+        rmError: new Error('permission denied')
+      }),
+      output
+    }, 'korea.yaml', { dir: profilesDir, yes: true })).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'COMMAND_FAILED'
+    });
+
+    expect(operations).toEqual([
+      'rm /etc/mihomo/profiles/korea.yaml'
+    ]);
+    expect(output.errorLines.join('\n')).toContain('删除 profile korea.yaml 失败：permission denied');
   });
 
   test('非法文件名不调用 rm', async () => {
