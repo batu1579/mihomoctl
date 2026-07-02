@@ -2,12 +2,18 @@ import { execFile, type ExecFileOptions } from 'node:child_process';
 import * as nodeFs from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { Command } from 'commander';
-import { select } from '@inquirer/prompts';
+import { search, select } from '@inquirer/prompts';
 
 import {
   handleStatusCommand,
   type StatusCommandDependencies
 } from './commands/status.js';
+import {
+  handleNodeCommand,
+  handleNodeList,
+  handleNodeUse,
+  type NodeCommandDependencies
+} from './commands/node.js';
 import {
   handleServiceAction,
   handleServiceCommand,
@@ -17,8 +23,8 @@ import {
 import type { AppDependencies, FileSystemPort, OutputPort, ProcessPort, PromptPort } from './core/dependencies.js';
 import { formatError } from './ui/format.js';
 
-type PendingCommandName = 'node' | 'config';
-type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & Pick<AppDependencies, 'clock'>;
+type PendingCommandName = 'config';
+type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & NodeCommandDependencies & Pick<AppDependencies, 'clock'>;
 type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<CliDependencies, 'fs' | 'fetch' | 'clock'>>;
 
 const execFileAsync = promisify(execFile);
@@ -56,7 +62,7 @@ export function createProgramWithDependencies(deps: CliDependencies): Command {
     .exitOverride();
 
   registerStatusCommand(program, deps);
-  registerPendingCommand(program, 'node', '管理代理节点选择');
+  registerNodeCommand(program, deps);
   registerServiceCommand(program, deps);
   registerPendingCommand(program, 'config', '管理 mihomo 配置文件');
 
@@ -130,6 +136,31 @@ function registerServiceCommand(program: Command, deps: CliDependencies): void {
     .description('重启 mihomo systemd 服务')
     .action(async () => {
       await handleServiceAction(deps, 'restart');
+    });
+}
+
+function registerNodeCommand(program: Command, deps: CliDependencies): void {
+  const node = program
+    .command('node')
+    .description('管理代理节点选择')
+    .action(async () => {
+      await handleNodeCommand(deps);
+    });
+
+  node
+    .command('list')
+    .description('列出可选代理节点')
+    .argument('[keyword]', '按关键词过滤节点')
+    .action(async (keyword: string | undefined) => {
+      await handleNodeList(deps, keyword);
+    });
+
+  node
+    .command('use')
+    .description('切换到指定代理节点')
+    .argument('<nodeName>', '节点名')
+    .action(async (nodeName: string) => {
+      await handleNodeUse(deps, nodeName);
     });
 }
 
@@ -278,9 +309,10 @@ function createNodeOutputPort(): OutputPort {
 function createNodePromptPort(): PromptPort {
   return {
     select: async (message, choices) => select({ message, choices }),
-    search: async () => {
-      throw new Error('search prompt 尚未实现');
-    },
+    search: async (message, source) => search({
+      message,
+      source: async (term: string | undefined) => source(term ?? '')
+    }),
     confirm: async () => {
       throw new Error('confirm prompt 尚未实现');
     }
