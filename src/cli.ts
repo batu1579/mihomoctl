@@ -22,6 +22,7 @@ type CliDependencies = ServiceCommandDependencies & StatusCommandDependencies & 
 type CliDependencyOverrides = ServiceCommandDependencies & Partial<Pick<CliDependencies, 'fs' | 'fetch' | 'clock'>>;
 
 const execFileAsync = promisify(execFile);
+const DEFAULT_FETCH_TIMEOUT_MS = 2500;
 
 class PendingCommandError extends Error {
   readonly exitCode = 1;
@@ -215,7 +216,13 @@ function createNodeProcessPort(): ProcessPort {
 function createNodeFetchPort(): AppDependencies['fetch'] {
   return {
     fetch: async (url, options) => {
-      const requestOptions: Parameters<typeof fetch>[1] = {};
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => {
+        controller.abort();
+      }, DEFAULT_FETCH_TIMEOUT_MS);
+      const requestOptions: Parameters<typeof fetch>[1] = {
+        signal: controller.signal
+      };
 
       if (options?.method !== undefined) {
         requestOptions.method = options.method;
@@ -229,20 +236,24 @@ function createNodeFetchPort(): AppDependencies['fetch'] {
         requestOptions.body = options.body;
       }
 
-      const response = await fetch(url, requestOptions);
+      try {
+        const response = await fetch(url, requestOptions);
 
-      return {
-        ok: response.ok,
-        status: response.status,
-        headers: {
-          get: (name) => response.headers.get(name)
-        },
-        text: async () => response.text(),
-        json: async () => {
-          const payload: unknown = await response.json();
-          return payload;
-        }
-      };
+        return {
+          ok: response.ok,
+          status: response.status,
+          headers: {
+            get: (name) => response.headers.get(name)
+          },
+          text: async () => response.text(),
+          json: async () => {
+            const payload: unknown = await response.json();
+            return payload;
+          }
+        };
+      } finally {
+        clearTimeout(timeoutId);
+      }
     }
   };
 }

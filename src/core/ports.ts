@@ -42,6 +42,14 @@ export async function readListeningPorts(process: ProcessPort): Promise<Result<L
     return err('COMMAND_FAILED', formatProcessFailure(result));
   }
 
+  if (result.stderr.trim().length > 0) {
+    return err('COMMAND_FAILED', formatProcessFailure(result));
+  }
+
+  if (hasUnexpectedDataOutput(result.stdout)) {
+    return err('COMMAND_FAILED', `ss -ltn 输出异常：${firstUnexpectedDataLine(result.stdout)}`);
+  }
+
   return ok(parseListeningPorts(result.stdout));
 }
 
@@ -68,7 +76,48 @@ function readLocalAddressToken(line: string): string | undefined {
   return columns[3];
 }
 
+function hasUnexpectedDataOutput(output: string): boolean {
+  const dataLines = readDataLines(output);
+
+  if (dataLines.length === 0) {
+    return false;
+  }
+
+  return !dataLines.some((line) => readPortNumber(line) !== undefined);
+}
+
+function firstUnexpectedDataLine(output: string): string {
+  return readDataLines(output)[0] ?? '无有效数据行';
+}
+
+function readDataLines(output: string): readonly string[] {
+  return output
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !isHeaderLine(line));
+}
+
+function isHeaderLine(line: string): boolean {
+  const firstColumn = line.split(/\s+/u)[0];
+  return firstColumn === 'State' || firstColumn === 'Netid';
+}
+
 function parseStatusPort(localAddress: string): StatusPort | undefined {
+  const port = readPortFromLocalAddress(localAddress);
+  return port !== undefined && isStatusPort(port) ? port : undefined;
+}
+
+function readPortNumber(line: string): number | undefined {
+  const localAddress = readLocalAddressToken(line);
+
+  if (localAddress === undefined) {
+    return undefined;
+  }
+
+  return readPortFromLocalAddress(localAddress);
+}
+
+function readPortFromLocalAddress(localAddress: string): number | undefined {
   const match = localAddress.match(/:(\d+)$/u);
   const portText = match?.[1];
 
@@ -76,8 +125,7 @@ function parseStatusPort(localAddress: string): StatusPort | undefined {
     return undefined;
   }
 
-  const port = Number(portText);
-  return isStatusPort(port) ? port : undefined;
+  return Number(portText);
 }
 
 function isStatusPort(port: number): port is StatusPort {

@@ -76,4 +76,44 @@ describe('端口监听状态', () => {
       }
     });
   });
+
+  test('ss exitCode 为 0 但 stderr 非空时返回命令错误', async () => {
+    const process: ProcessPort = {
+      execFile: async () => ({
+        exitCode: 0,
+        stdout: 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n',
+        stderr: 'Cannot open netlink socket: Operation not permitted\n'
+      })
+    };
+
+    const result = await readListeningPorts(process);
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        code: 'COMMAND_FAILED'
+      }
+    });
+  });
+
+  test('ss 正常输出但没有监听行时返回全部未监听', async () => {
+    const process: ProcessPort = {
+      execFile: async () => ({
+        exitCode: 0,
+        stdout: 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n',
+        stderr: ''
+      })
+    };
+
+    const result = await readListeningPorts(process);
+
+    expect(result).toEqual({
+      ok: true,
+      value: {
+        7890: false,
+        7891: false,
+        9090: false
+      }
+    });
+  });
 });

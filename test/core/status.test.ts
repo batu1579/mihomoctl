@@ -208,4 +208,28 @@ describe('状态报告汇总', () => {
       reachable: false
     });
   });
+
+  test('mihomo API 和网络检查超时时降级且不阻塞状态报告', async () => {
+    const fetch: FetchPort = {
+      fetch: async () => new Promise<FetchResponse>(() => undefined)
+    };
+
+    const report = await buildStatusReport({
+      ...createDeps({ fetch }),
+      checkTimeoutMs: 1
+    });
+
+    expect(report.proxy.state).toBe('unknown');
+    expect(report.network).toEqual({
+      ipinfo: {
+        reachable: false
+      },
+      openai: {
+        reachable: false
+      },
+      google: {
+        reachable: false
+      }
+    });
+  });
 });
